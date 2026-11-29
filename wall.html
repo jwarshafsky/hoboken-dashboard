@@ -4304,6 +4304,582 @@
 })();
 </script>
 <!-- FISHTANK:END -->
+<!-- MENORAH:BEGIN -->
+<!-- Hanukkah menorah (Jeff, 2026-11-29): "a menorah decorated in a festive
+     Hanukkah way ... the kids can light the menorah each day ... if they touch
+     the menorah candle it lights up." The TV is not a touchscreen: the Aqara
+     G350 across the living room watches it, and menorah.service
+     (~/apps/menorah, :5019) lights a candle when a hand covers it in the
+     camera picture. This page only DRAWS what /api/menorah says: tonight's
+     candles, which are lit, and the geometry (`layout`), which is the one copy
+     shared with the camera watcher. Full screen like Frame; picked on the Wall
+     Board ("Menorah"), and auto shows it on Hanukkah evenings when everyone is
+     home (see autoMain).
+     DON'T animate anything over a candle BODY: the watcher reads "something
+     darker over the candle" as a touch. Flames, glows and sparks sit above the
+     wick and only ever add light, which it ignores. -->
+<style>
+  #menorahMode { display: none; }
+  body.menorah-mode #menorahMode {
+    display: block; position: fixed; inset: 0; z-index: 1550; overflow: hidden;
+    background-color: #070c2b;
+  }
+  body.menorah-mode > *:not(#menorahMode) { display: none !important; }
+  #menStage { position: absolute; left: 50%; top: 50%; width: 930px; height: 539px;
+              transform: translate(-50%, -50%); }
+  #menStage canvas { position: absolute; left: 0; top: 0; width: 930px; height: 539px; }
+  #menSub {
+    position: absolute; left: 0; right: 0; top: 101px; text-align: center;
+    font-family: Roboto, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 16px; font-weight: 600; line-height: 22px; letter-spacing: .05em;
+    color: #d3e2ff;
+  }
+  #menSub .dot { color: #f2c14e; padding: 0 8px; }
+  #menSub.msg span.m {
+    display: inline-block; max-width: 640px; padding: 1px 16px; border-radius: 999px;
+    background-color: rgba(10, 18, 60, .85); border: 1px solid rgba(242, 193, 78, .55);
+    color: #fff6dc; letter-spacing: .02em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: top;
+  }
+  #menorahMode.calib #menSub { display: none; }
+</style>
+<div id="menorahMode">
+  <div id="menStage">
+    <canvas id="menBg"></canvas>
+    <canvas id="menFx"></canvas>
+    <div id="menSub"></div>
+  </div>
+</div>
+<script>
+window.Menorah = (function () {
+  'use strict';
+  var W = 930, H = 539;
+  var root, stage, bg, fx, bctx, fctx, subEl;
+  var RB = 1, RF = 1;                 // backing pixels per CSS px: background, effects
+  var running = false, raf = 0, lastDraw = 0;
+  var st = null, gen = null, pollTimer = 0, pollCtl = null, lastPollOk = 0, watchdog = 0;
+  var litAt = {}, celebrateAt = 0, bgKey = '', sprites = null, byP = {};
+  var fpsN = 0, fpsT0 = 0, fps = 0;
+  var msg = '';
+  var HEADLESS = /HeadlessChrome/.test(navigator.userAgent);
+  var GOLD = ['#c8902a', '#f6d77a', '#d9a640', '#f6d77a', '#c8902a'];
+  // Stripe colour per holder (4 = the shamash). Light enough that the white of
+  // the candle still dominates: the camera watcher needs a bright candle.
+  var STRIPE = ['#3f7cf0', '#7fb6ff', '#3f7cf0', '#7fb6ff', '#e0ad3a', '#7fb6ff', '#3f7cf0', '#7fb6ff', '#3f7cf0'];
+
+  function rng(seed) {                 // mulberry32: same sky every load
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function sizeAll() {
+    var tvSim = document.documentElement.classList.contains('tv-sim');
+    var k = tvSim ? 1 : Math.min(window.innerWidth / W, window.innerHeight / H) || 1;
+    stage.style.transform = 'translate(-50%, -50%) scale(' + k + ')';
+    var dpr = (window.devicePixelRatio || 1) * k;
+    RB = Math.min(2, dpr);
+    RF = Math.min(1.5, dpr);
+    bg.width = Math.round(W * RB); bg.height = Math.round(H * RB);
+    fx.width = Math.round(W * RF); fx.height = Math.round(H * RF);
+    sprites = makeSprites();
+    bgKey = '';
+  }
+
+  // ---- static picture (redrawn only when tonight's candle set changes) ----
+  function goldGrad(c, x0, x1) {
+    var g = c.createLinearGradient(x0, 0, x1, 0);
+    for (var i = 0; i < GOLD.length; i++) g.addColorStop(i / (GOLD.length - 1), GOLD[i]);
+    return g;
+  }
+
+  function davidStar(c, x, y, r) {
+    for (var t = 0; t < 2; t++) {
+      c.beginPath();
+      for (var k = 0; k < 3; k++) {
+        var a = (t ? Math.PI / 2 : -Math.PI / 2) + k * 2 * Math.PI / 3;
+        var px = x + r * Math.cos(a), py = y + r * Math.sin(a);
+        if (k) c.lineTo(px, py); else c.moveTo(px, py);
+      }
+      c.closePath(); c.stroke();
+    }
+  }
+
+  function goldStroke(c, path, w, x0, x1) {
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    c.strokeStyle = '#5e420e'; c.lineWidth = w + 4; path(); c.stroke();
+    c.strokeStyle = goldGrad(c, x0, x1); c.lineWidth = w; path(); c.stroke();
+    c.save(); c.translate(0, -w * 0.22);
+    c.strokeStyle = 'rgba(255, 244, 196, .55)'; c.lineWidth = Math.max(1.2, w * 0.28); path(); c.stroke();
+    c.restore();
+  }
+
+  function dreidel(c, x, y, s, rot, face, side, letter, letterCol) {
+    c.save(); c.translate(x, y); c.rotate(rot);
+    c.fillStyle = 'rgba(0,0,0,.28)';
+    c.beginPath(); c.ellipse(4, s * 0.98, s * 0.42, s * 0.08, 0, 0, Math.PI * 2); c.fill();
+    c.fillStyle = side;                                   // handle
+    c.fillRect(-s * 0.07, -s * 0.78, s * 0.14, s * 0.32);
+    c.beginPath();                                        // point
+    c.moveTo(-s * 0.5, s * 0.35); c.lineTo(s * 0.5, s * 0.35); c.lineTo(0, s * 0.9); c.closePath();
+    c.fill();
+    var g = c.createLinearGradient(-s * 0.5, 0, s * 0.5, 0);
+    g.addColorStop(0, face); g.addColorStop(0.55, face); g.addColorStop(1, side);
+    c.fillStyle = g;
+    c.beginPath();
+    if (c.roundRect) c.roundRect(-s * 0.5, -s * 0.5, s, s * 0.88, s * 0.1);
+    else c.rect(-s * 0.5, -s * 0.5, s, s * 0.88);
+    c.fill();
+    c.strokeStyle = 'rgba(255,255,255,.35)'; c.lineWidth = 1.2; c.stroke();
+    c.fillStyle = letterCol || '#fff';
+    c.font = '700 ' + Math.round(s * 0.62) + 'px "Noto Sans Hebrew", "Noto Sans", Arial, sans-serif';
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(letter, 0, -s * 0.06);
+    c.restore();
+  }
+
+  function gelt(c, x, y, r) {
+    c.fillStyle = 'rgba(0,0,0,.25)';
+    c.beginPath(); c.ellipse(x + 2, y + r * 0.55, r, r * 0.35, 0, 0, Math.PI * 2); c.fill();
+    var g = c.createRadialGradient(x - r * 0.35, y - r * 0.35, 1, x, y, r);
+    g.addColorStop(0, '#fff2b0'); g.addColorStop(0.5, '#f2c14e'); g.addColorStop(1, '#a8761c');
+    c.fillStyle = g;
+    c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = '#8a5f12'; c.lineWidth = 1.2; c.stroke();
+    c.strokeStyle = 'rgba(120, 80, 10, .8)'; c.lineWidth = 1.1;
+    davidStar(c, x, y, r * 0.55);
+  }
+
+  function drawBg() {
+    var c = bctx;
+    c.setTransform(RB, 0, 0, RB, 0, 0);
+    var g = c.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#13236a'); g.addColorStop(0.55, '#0b1645'); g.addColorStop(1, '#060a27');
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    var rg = c.createRadialGradient(465, 330, 20, 465, 330, 380);
+    rg.addColorStop(0, 'rgba(255, 196, 96, .13)'); rg.addColorStop(1, 'rgba(255, 196, 96, 0)');
+    c.fillStyle = rg; c.fillRect(0, 0, W, H);
+
+    // Stars, kept off the menorah and the title.
+    var r = rng(5787);
+    for (var i = 0; i < 150; i++) {
+      var x = r() * W, y = r() * H * 0.86, s = 0.5 + r() * 1.4, a = 0.35 + r() * 0.6;
+      if (x > 92 && x < 838 && y > 128) continue;
+      if (x > 285 && x < 645 && y > 40 && y < 128) continue;
+      c.fillStyle = 'rgba(235, 242, 255,' + a.toFixed(2) + ')';
+      c.beginPath(); c.arc(x, y, s, 0, Math.PI * 2); c.fill();
+      if (s > 1.65) {
+        c.strokeStyle = 'rgba(235, 242, 255,' + (a * 0.5).toFixed(2) + ')'; c.lineWidth = 0.7;
+        c.beginPath(); c.moveTo(x - 5, y); c.lineTo(x + 5, y); c.moveTo(x, y - 5); c.lineTo(x, y + 5); c.stroke();
+      }
+    }
+    c.lineWidth = 2;
+    [[48, 168, 19], [884, 176, 21], [44, 352, 14], [890, 362, 15], [228, 150, 9], [704, 150, 9]]
+      .forEach(function (d) {
+        c.strokeStyle = 'rgba(160, 196, 255, .28)'; davidStar(c, d[0], d[1], d[2]);
+      });
+
+    // Bunting: two swags of blue / white / silver flags across the top.
+    var FL = ['#2c64d8', '#f3f6ff', '#b8c2d6', '#79b4ff'];
+    [[0, 465], [465, 930]].forEach(function (sw, si) {
+      var x0 = sw[0], x1 = sw[1], sag = 26;
+      var yAt = function (x) { var u = (x - x0) / (x1 - x0); return 5 + sag * 4 * u * (1 - u); };
+      c.strokeStyle = 'rgba(232, 237, 247, .8)'; c.lineWidth = 1.4;
+      c.beginPath();
+      for (var x = x0; x <= x1; x += 6) { if (x === x0) c.moveTo(x, yAt(x)); else c.lineTo(x, yAt(x)); }
+      c.stroke();
+      var n = 11;
+      for (var k = 0; k < n; k++) {
+        var xa = x0 + (k + 0.25) * (x1 - x0) / n, xb = xa + (x1 - x0) / n * 0.62;
+        var ya = yAt(xa), yb = yAt(xb), xm = (xa + xb) / 2;
+        var col = FL[(k + si * 2) % FL.length];
+        c.fillStyle = col;
+        c.beginPath(); c.moveTo(xa, ya); c.lineTo(xb, yb); c.lineTo(xm, (ya + yb) / 2 + 25); c.closePath(); c.fill();
+        c.strokeStyle = 'rgba(0, 0, 0, .18)'; c.lineWidth = 0.8; c.stroke();
+        if (col === '#f3f6ff') {
+          c.strokeStyle = '#2c64d8'; c.lineWidth = 1.1;
+          davidStar(c, xm, (ya + yb) / 2 + 9, 4.6);
+        }
+      }
+    });
+
+    // Title.
+    c.save();
+    c.font = '700 40px "Noto Serif", Georgia, "Times New Roman", serif';
+    c.textAlign = 'center'; c.textBaseline = 'alphabetic';
+    var tg = c.createLinearGradient(0, 62, 0, 94);
+    tg.addColorStop(0, '#fff6cf'); tg.addColorStop(0.5, '#f4c95a'); tg.addColorStop(1, '#c48a1f');
+    c.shadowColor = 'rgba(255, 196, 80, .65)'; c.shadowBlur = 18;
+    c.fillStyle = tg; c.fillText('Happy Hanukkah', 465, 92);
+    c.shadowBlur = 0;
+    c.lineWidth = 1; c.strokeStyle = 'rgba(110, 70, 8, .55)'; c.strokeText('Happy Hanukkah', 465, 92);
+    c.restore();
+
+    // Shelf the menorah stands on.
+    var sg = c.createLinearGradient(0, 524, 0, H);
+    sg.addColorStop(0, '#16245e'); sg.addColorStop(1, '#0a1236');
+    c.fillStyle = sg; c.fillRect(0, 528, W, H - 528);
+    c.fillStyle = 'rgba(255, 220, 140, .12)'; c.fillRect(0, 528, W, 1.5);
+
+    if (!st || !st.layout) return;
+    var L = st.layout.candles;
+    var cx = 465, armY = L[0].base + 14;
+
+    // Arms: one elliptical arc per pair of holders, into the stem.
+    for (var p = 0; p < 4; p++) {
+      (function (p) {
+        var rx = cx - L[p].x, ry = rx * 0.42;
+        goldStroke(c, function () {
+          c.beginPath(); c.ellipse(cx, armY, rx, ry, 0, 0, Math.PI);
+        }, 8, cx - rx, cx + rx);
+      })(p);
+    }
+    // Stem, knots, medallion, foot.
+    goldStroke(c, function () { c.beginPath(); c.moveTo(cx, L[4].base + 14); c.lineTo(cx, 506); }, 13, cx - 7, cx + 7);
+    for (p = 0; p < 4; p++) {
+      var ky = armY + (cx - L[p].x) * 0.42;
+      c.fillStyle = goldGrad(c, cx - 8, cx + 8);
+      c.beginPath(); c.arc(cx, ky, 7, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = '#5e420e'; c.lineWidth = 1; c.stroke();
+    }
+    c.fillStyle = '#1f4fbf';
+    c.beginPath(); c.arc(cx, 455, 14, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = goldGrad(c, cx - 14, cx + 14); c.lineWidth = 3; c.stroke();
+    c.strokeStyle = '#f3f6ff'; c.lineWidth = 1.6; davidStar(c, cx, 455, 8.5);
+    c.fillStyle = goldGrad(c, cx - 78, cx + 78);
+    c.beginPath();
+    c.moveTo(cx - 20, 504); c.quadraticCurveTo(cx - 30, 518, cx - 74, 524);
+    c.lineTo(cx + 74, 524); c.quadraticCurveTo(cx + 30, 518, cx + 20, 504); c.closePath(); c.fill();
+    c.strokeStyle = '#5e420e'; c.lineWidth = 1.5; c.stroke();
+    c.fillRect(cx - 82, 524, 164, 7);
+    c.strokeRect(cx - 82, 524, 164, 7);
+
+    // Candles (bodies are static: the camera watcher compares against them),
+    // then the cups in front of their feet.
+    var present = {};
+    (st.candles || []).forEach(function (q) { present[q] = 1; });
+    L.forEach(function (d) {
+      if (!present[d.p]) return;
+      var x0 = d.x - d.w / 2;
+      c.save();
+      c.beginPath();
+      if (c.roundRect) c.roundRect(x0, d.top, d.w, d.base - d.top + 2, [4, 4, 1, 1]);
+      else c.rect(x0, d.top, d.w, d.base - d.top + 2);
+      c.fillStyle = '#f7f9ff'; c.fill();
+      c.clip();
+      c.fillStyle = STRIPE[d.p];
+      for (var yy = d.top - 30; yy < d.base + 30; yy += 19) {
+        c.beginPath();
+        c.moveTo(x0 - 2, yy); c.lineTo(x0 + d.w + 2, yy - 12);
+        c.lineTo(x0 + d.w + 2, yy - 5); c.lineTo(x0 - 2, yy + 7); c.closePath(); c.fill();
+      }
+      var sh = c.createLinearGradient(x0, 0, x0 + d.w, 0);
+      sh.addColorStop(0, 'rgba(255,255,255,.22)'); sh.addColorStop(0.5, 'rgba(255,255,255,0)');
+      sh.addColorStop(1, 'rgba(10,20,70,.16)');
+      c.fillStyle = sh; c.fillRect(x0, d.top, d.w, d.base - d.top);
+      c.restore();
+      c.strokeStyle = '#2a2420'; c.lineWidth = 2.2; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(d.x, d.top); c.lineTo(d.x + 0.6, d.top - 7); c.stroke();
+    });
+    L.forEach(function (d) {
+      var cw = d.w + 16;
+      c.fillStyle = goldGrad(c, d.x - cw / 2, d.x + cw / 2);
+      c.beginPath();
+      c.moveTo(d.x - cw / 2, d.base); c.lineTo(d.x + cw / 2, d.base);
+      c.lineTo(d.x + cw / 2 - 6, d.base + 14); c.lineTo(d.x - cw / 2 + 6, d.base + 14); c.closePath();
+      c.fill(); c.strokeStyle = '#5e420e'; c.lineWidth = 1.3; c.stroke();
+      c.fillStyle = 'rgba(255, 244, 196, .6)'; c.fillRect(d.x - cw / 2 + 2, d.base + 1, cw - 4, 2);
+    });
+
+    // Dreidels and gelt in the corners.
+    dreidel(c, 62, 462, 44, -0.22, '#3f7cf0', '#1d3f97', 'נ');
+    dreidel(c, 150, 492, 30, 0.32, '#e6ecf8', '#9aa6bd', 'ג', '#1d3f97');
+    dreidel(c, 866, 466, 42, 0.2, '#79b4ff', '#2c64d8', 'ה');
+    gelt(c, 34, 515, 11); gelt(c, 232, 515, 10);
+    gelt(c, 768, 514, 12); gelt(c, 797, 520, 11); gelt(c, 786, 499, 10); gelt(c, 902, 518, 10);
+  }
+
+  // ---- sprites (flame + glow), made once per canvas size ----
+  function makeSprites() {
+    function cv(w, h) { var e = document.createElement('canvas'); e.width = Math.ceil(w * RF); e.height = Math.ceil(h * RF); return e; }
+    var fw = 22, fh = 46;
+    var f = cv(fw, fh), c = f.getContext('2d');
+    c.scale(RF, RF);
+    var cx = fw / 2;
+    function drop(sx, sy, ty, by) {
+      c.beginPath();
+      c.moveTo(cx, ty);
+      c.bezierCurveTo(cx + sx, ty + (by - ty) * 0.34, cx + sx * 1.05, by - sy, cx, by);
+      c.bezierCurveTo(cx - sx * 1.05, by - sy, cx - sx, ty + (by - ty) * 0.34, cx, ty);
+      c.closePath();
+    }
+    var g = c.createRadialGradient(cx, 33, 1, cx, 30, 26);
+    g.addColorStop(0, '#fffbe6'); g.addColorStop(0.3, '#ffe07a'); g.addColorStop(0.62, '#ff9e2c');
+    g.addColorStop(1, 'rgba(255, 96, 20, .15)');
+    c.fillStyle = g; drop(9.5, 9, 1, 45); c.fill();
+    c.fillStyle = 'rgba(255, 255, 240, .9)'; drop(4.2, 4, 20, 43); c.fill();
+    c.fillStyle = 'rgba(80, 140, 255, .55)';
+    c.beginPath(); c.ellipse(cx, 42.5, 3.2, 2.6, 0, 0, Math.PI * 2); c.fill();
+
+    var gw = 130, gl = cv(gw, gw), d = gl.getContext('2d');
+    d.scale(RF, RF);
+    var rg = d.createRadialGradient(gw / 2, gw / 2, 2, gw / 2, gw / 2, gw / 2);
+    rg.addColorStop(0, 'rgba(255, 214, 120, .55)'); rg.addColorStop(0.35, 'rgba(255, 180, 70, .2)');
+    rg.addColorStop(1, 'rgba(255, 160, 60, 0)');
+    d.fillStyle = rg; d.fillRect(0, 0, gw, gw);
+    return { flame: f, fw: fw, fh: fh, glow: gl, gw: gw };
+  }
+
+  // ---- per frame ----
+  function wobble(t, p) {
+    var ph = p * 1.7;
+    return Math.sin(t * 7.3 + ph) * 0.5 + Math.sin(t * 12.9 + ph * 2.1) * 0.3 + Math.sin(t * 23.1 + ph * 3.3) * 0.2;
+  }
+  function easeOutBack(u) { var s = 1.7; u -= 1; return u * u * ((s + 1) * u + s) + 1; }
+
+  function nextToLight() {
+    if (!st) return null;
+    var lit = {}; st.lit.forEach(function (p) { lit[p] = 1; });
+    if (st.candles.indexOf(4) !== -1 && !lit[4]) return 4;      // the shamash first
+    for (var i = 0; i < st.candles.length; i++) {                // then newest (leftmost) first
+      var p = st.candles[i];
+      if (p !== 4 && !lit[p]) return p;
+    }
+    return null;
+  }
+
+  function frame(ts) {
+    raf = requestAnimationFrame(frame);
+    if (document.hidden || document.body.classList.contains('sleeping')) return;
+    if (ts - lastDraw < 32) return;                              // ~30 fps is plenty for a flame
+    lastDraw = ts;
+    fpsN++;
+    if (ts - fpsT0 > 5000) { fps = Math.round(fpsN * 1000 / (ts - fpsT0)); fpsN = 0; fpsT0 = ts; }
+    var c = fctx;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, fx.width, fx.height);
+    c.setTransform(RF, 0, 0, RF, 0, 0);
+    if (!st) return;
+    if (st.calib) {
+      c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
+      if (st.calib === 'markers') {
+        c.fillStyle = '#fff';
+        (st.calib_markers || []).forEach(function (m) { c.fillRect(m[0] - 20, m[1] - 20, 40, 40); });
+      }
+      return;
+    }
+    var now = Date.now(), t = now / 1000;
+    var lit = {}; st.lit.forEach(function (p) { lit[p] = 1; });
+    var nxt = nextToLight();
+    var S = sprites;
+    st.candles.forEach(function (p) {
+      var d = byP[p]; if (!d) return;
+      var wx = d.x + 0.6, wy = d.top - 6;
+      if (lit[p]) {
+        var age = now - (litAt[p] || 0);
+        var grow = age < 650 ? Math.max(0.05, easeOutBack(age / 650)) : 1;
+        var n = wobble(t, p), n2 = wobble(t * 0.8 + 3, p + 9);
+        c.globalAlpha = Math.min(1, grow) * (0.62 + 0.14 * n);
+        c.drawImage(S.glow, wx - S.gw / 2, wy - 18 - S.gw / 2, S.gw, S.gw);
+        c.globalAlpha = 1;
+        c.save();
+        c.translate(wx, wy + 3);
+        c.transform(1, 0, -0.07 * n2, 1, 0, 0);
+        c.scale(1.2 * grow * (1 + 0.05 * n2), 1.2 * grow * (1 + 0.09 * n));
+        c.drawImage(S.flame, -S.fw / 2, -S.fh, S.fw, S.fh);
+        c.restore();
+        if (age < 1000) {                                        // the strike: sparks off the wick
+          var u = age / 1000;
+          c.fillStyle = 'rgba(255, 236, 160,' + (1 - u).toFixed(2) + ')';
+          for (var i = 0; i < 12; i++) {
+            var a = -Math.PI / 2 + (i - 5.5) * 0.24, v = 34 + (i * 37 % 23);
+            c.beginPath();
+            c.arc(wx + Math.cos(a) * v * u, wy - 12 + Math.sin(a) * v * u + 30 * u * u, 1.8 * (1 - u) + 0.4, 0, Math.PI * 2);
+            c.fill();
+          }
+        }
+      } else if (p === nxt) {
+        // "Touch me": a twinkle where the flame will be (above the body).
+        var pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
+        var r = 6 + 3 * pulse, y = wy - 17;
+        c.globalAlpha = 0.45 + 0.5 * pulse;
+        c.fillStyle = '#fff7d6';
+        c.beginPath();
+        c.moveTo(wx, y - r); c.quadraticCurveTo(wx, y, wx + r, y); c.quadraticCurveTo(wx, y, wx, y + r);
+        c.quadraticCurveTo(wx, y, wx - r, y); c.quadraticCurveTo(wx, y, wx, y - r); c.fill();
+        c.globalAlpha = 1;
+      }
+    });
+    var ca = now - celebrateAt;
+    if (celebrateAt && ca > 0 && ca < 8000) {                     // every candle lit: gelt + confetti
+      var fade = ca > 7000 ? (8000 - ca) / 1000 : 1;
+      var rr = rng(18);
+      for (var k = 0; k < 70; k++) {
+        var x = rr() * W, sp = 90 + rr() * 110, ph = rr() * 6.28, kind = rr();
+        var yy = -20 + (ca / 1000) * sp - rr() * 260;
+        if (yy < -20 || yy > H + 20) continue;
+        var xx = x + Math.sin(ph + ca / 600) * 14;
+        c.globalAlpha = fade;
+        if (kind < 0.4) {
+          c.fillStyle = '#f2c14e';
+          c.beginPath(); c.ellipse(xx, yy, 7, 7 * Math.abs(Math.cos(ph + ca / 300)) + 1, 0, 0, Math.PI * 2); c.fill();
+        } else {
+          c.fillStyle = kind < 0.7 ? '#79b4ff' : '#ffffff';
+          c.save(); c.translate(xx, yy); c.rotate(ph + ca / 400); c.fillRect(-4, -2, 8, 4); c.restore();
+        }
+      }
+      c.globalAlpha = 1;
+    }
+  }
+
+  // ---- text line under the title ----
+  function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+  function updateText() {
+    if (!subEl) return;
+    root.classList.toggle('calib', !!(st && st.calib));
+    if (msg) {
+      subEl.className = 'msg';
+      subEl.innerHTML = '';
+      var m = document.createElement('span'); m.className = 'm'; m.textContent = msg;
+      subEl.appendChild(m);
+      return;
+    }
+    subEl.className = '';
+    if (!st) { subEl.textContent = ''; return; }
+    var left = st.candles.length - st.lit.length;
+    var a, b;
+    if (st.practice) {
+      a = 'Practice menorah';
+      b = st.next ? 'Hanukkah starts ' + st.next.label + ' at sundown' : 'Touch a candle to light it';
+      if (left === 0) b = 'All the candles are lit!';
+    } else {
+      a = 'Night ' + st.night + ' of 8';
+      b = left === 0 ? 'All ' + plural(st.candles.length, 'candle') + ' are lit!'
+        : (st.lit.length === 0 ? 'Touch a candle to light it' : plural(left, 'candle') + ' left to light');
+    }
+    subEl.textContent = '';
+    subEl.appendChild(document.createTextNode(a));
+    var dot = document.createElement('span'); dot.className = 'dot'; dot.textContent = '✦';
+    subEl.appendChild(dot);
+    subEl.appendChild(document.createTextNode(b));
+  }
+
+  // ---- a soft chime when a candle catches (WebAudio; silent if not allowed) ----
+  var actx = null;
+  function chime(big) {
+    try {
+      if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+      if (actx.state === 'suspended') actx.resume();
+      var t0 = actx.currentTime + 0.02;
+      var notes = big ? [659.25, 783.99, 987.77, 1318.5] : [1318.5, 1975.5];
+      notes.forEach(function (f, i) {
+        var o = actx.createOscillator(), g = actx.createGain();
+        o.type = 'sine'; o.frequency.value = f;
+        var s0 = t0 + (big ? i * 0.15 : i * 0.04);
+        g.gain.setValueAtTime(0.0001, s0);
+        g.gain.exponentialRampToValueAtTime(big ? 0.05 : 0.04, s0 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, s0 + 1.3);
+        o.connect(g); g.connect(actx.destination);
+        o.start(s0); o.stop(s0 + 1.4);
+      });
+    } catch (e) {}
+  }
+
+  function setState(s) {
+    var prev = st;
+    st = s; gen = s.gen;
+    window._menorahInfo = s;
+    byP = {};
+    (s.layout ? s.layout.candles : []).forEach(function (d) { byP[d.p] = d; });
+    if (prev && prev.candles.join() === s.candles.join()) {
+      var fresh = s.lit.filter(function (p) { return prev.lit.indexOf(p) === -1; });
+      fresh.forEach(function (p) { litAt[p] = Date.now(); });
+      var all = s.candles.length > 0 && s.lit.length === s.candles.length;
+      if (fresh.length && all) { celebrateAt = Date.now() + 900; setTimeout(function () { chime(true); }, 900); }
+      else if (fresh.length) chime(false);
+    }
+    // Confetti only over a fully lit menorah: falling over unlit candles it
+    // would look like a hand to the camera watcher.
+    if (s.lit.length < s.candles.length) celebrateAt = 0;
+    var key = s.candles.join(',') + '|' + (s.layout ? 1 : 0);
+    if (key !== bgKey) { bgKey = key; drawBg(); }
+    updateText();
+  }
+
+  // ---- long-poll: answers the moment a candle changes ----
+  function schedule(ms) { clearTimeout(pollTimer); if (running) pollTimer = setTimeout(poll, ms); }
+  function poll() {
+    if (!running) return;
+    if (typeof IS_LOCAL !== 'undefined' && !IS_LOCAL) return;
+    if (typeof isSleeping === 'function' && isSleeping()) { schedule(15000); return; }
+    var url = '/api/menorah?wall=1' + (fps ? '&fps=' + fps : '') +
+              (gen !== null && !HEADLESS ? '&wait=' + gen : '');
+    var ctl = window.AbortController ? new AbortController() : null;
+    pollCtl = ctl;
+    // The body read is inside the timeout too: a WiFi stall mid-body once hung
+    // the wall's location loop for an hour (2026-09-28).
+    var to = setTimeout(function () { if (ctl) ctl.abort(); }, 40000);
+    fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (s) {
+        clearTimeout(to);
+        if (ctl !== pollCtl) return;
+        lastPollOk = Date.now();
+        if (s) setState(s);
+        schedule(HEADLESS ? 3000 : (s ? 0 : 3000));
+      })
+      .catch(function () { clearTimeout(to); if (ctl === pollCtl) schedule(3000); });
+  }
+
+  function start(el) {
+    if (running) return;
+    root = el; stage = document.getElementById('menStage');
+    bg = document.getElementById('menBg'); fx = document.getElementById('menFx');
+    subEl = document.getElementById('menSub');
+    bctx = bg.getContext('2d'); fctx = fx.getContext('2d');
+    running = true;
+    sizeAll();
+    if (st) { bgKey = ''; setState(st); } else drawBg();
+    gen = null;                        // first poll answers at once
+    lastPollOk = Date.now();
+    poll();
+    clearInterval(watchdog);
+    watchdog = setInterval(function () {
+      if (running && Date.now() - lastPollOk > 60000) { if (pollCtl) pollCtl.abort(); pollCtl = null; gen = null; lastPollOk = Date.now(); poll(); }
+    }, 30000);
+    fpsT0 = performance.now(); fpsN = 0;
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(frame);
+  }
+
+  function stop() {
+    if (!running) return;
+    running = false;
+    cancelAnimationFrame(raf); clearTimeout(pollTimer); clearInterval(watchdog);
+    if (pollCtl) pollCtl.abort();
+    pollCtl = null;
+    // Tell the camera watcher the menorah is off the wall now, rather than
+    // when its abandoned long-poll times out.
+    if (typeof IS_LOCAL === 'undefined' || IS_LOCAL) {
+      fetch('/api/menorah?wall=1&bye=1', { cache: 'no-store' }).catch(function () {});
+    }
+  }
+
+  window.addEventListener('resize', function () { if (running) { sizeAll(); drawBg(); bgKey = st ? st.candles.join(',') + '|1' : ''; } });
+
+  return {
+    start: start, stop: stop,
+    running: function () { return running; },
+    fps: function () { return fps; },
+    message: function (text) { msg = text || ''; if (running) updateText(); },
+    state: function () { return st; }
+  };
+})();
+</script>
+<!-- MENORAH:END -->
 <script>
 // ============================================================
 // TV SIMULATION MODE — ?tv in URL renders the dashboard at fixed 930x539,
@@ -8022,6 +8598,7 @@ function fetchWallMessage() {
       // mirrored onto the mat — a message nobody sees is worse than a mat with
       // something on it.
       const fm = document.getElementById('frameMsg');
+      if (window.Menorah) Menorah.message(text ? text + (data.sender ? '   \u2014 ' + data.sender : '') : '');
       if (!text) {
         box.hidden = true;
         if (fm) fm.textContent = '';
@@ -8144,6 +8721,15 @@ function autoMain(){
   // readable 'art' dashboard until 9 PM (isLateMode), unchanged.
   // everyoneHomeSettled(), not _everyoneHome: the last arrival has to have been
   // home for EVERYONE_HOME_SETTLE_MS before the dashboard gives way to Frame.
+  // Hanukkah (Jeff, 2026-11-29: "make it so the kids can light the menorah
+  // each day"): on the eight nights, from 4 PM, with everyone home, auto shows
+  // the menorah so nobody has to pick it on the Wall Board every evening (the
+  // morning reset puts the wall back on Auto each day). It wins over Frame and
+  // the evening map: everyone is home, so there is nobody left to track.
+  // menorah.service decides whether tonight is a Hanukkah night
+  // (fetchMenorahInfo below keeps _menorahInfo current).
+  if (window._menorahInfo && _menorahInfo.hanukkah && everyoneHomeSettled() &&
+      now.getHours() >= 16) return 'menorah';
   if (everyoneHomeSettled() && !weekend && now.getHours() >= 19) return 'frame';
   if (!everyoneHomeSettled() || inCommuteWindow()) return 'map';
   if (weekend && !isLateMode()) return 'art';
@@ -8179,6 +8765,9 @@ function applyWallConfig(){
   const frame = eff === 'frame';
   // The fish tank is only ever hand-picked; autoMain() never returns it.
   const fish = eff === 'fish';
+  // The menorah is full screen like Frame (MENORAH block above). Hand-picked,
+  // or auto on Hanukkah evenings (autoMain).
+  const men = eff === 'menorah';
   // Frame implies show-art: same picture pipeline (ensureArt/renderArt paint
   // #frameImg once frame-mode is on), and frame-mode's CSS hides the rest
   // anyway. Kept as it was so an auto-Frame and a hand-picked Frame are
@@ -8187,12 +8776,18 @@ function applyWallConfig(){
   const wasShowing = document.body.classList.contains('show-art');
   const wasFrame = document.body.classList.contains('frame-mode');
   const wasFish = document.body.classList.contains('show-fish');
+  const wasMen = document.body.classList.contains('menorah-mode');
   document.body.classList.toggle('frame-mode', frame);
   document.body.classList.toggle('show-art', !!want);
   document.body.classList.toggle('show-fish', fish);
+  document.body.classList.toggle('menorah-mode', men);
   if (fish !== wasFish && window.FishTank) {
     if (fish) FishTank.start(document.getElementById('fishPanel'));
     else FishTank.stop();
+  }
+  if (men !== wasMen && window.Menorah) {
+    if (men) Menorah.start(document.getElementById('menorahMode'));
+    else Menorah.stop();
   }
   if (frame !== wasFrame) { moveTicker(frame); placeCamOverlay(); }
   // Coming back to the MAP from art/frame: #hobokenMap was display:none, so
@@ -8200,7 +8795,7 @@ function applyWallConfig(){
   // face markers are positioned ("map doesn't load fully", Jeff 2026-08-30).
   // Re-measure once the DOM has flipped to block, then re-fit to the family so
   // it renders complete immediately instead of waiting for the next poll.
-  if (((wasShowing && !want) || (wasFish && !fish)) && _hobokenMap) {
+  if (((wasShowing && !want) || (wasFish && !fish) || (wasMen && !men)) && _hobokenMap) {
     setTimeout(function () {
       if (!_hobokenMap) return;
       _hobokenMap.invalidateSize();
@@ -8497,6 +9092,21 @@ function fetchWallConfig(){
     })
     .catch(function () { /* keep whatever we last applied */ });
 }
+// Is tonight a Hanukkah night? Asked of menorah.service (the one place that
+// knows the dates) every 10 minutes, so autoMain() can put the menorah up on
+// its own. While the menorah is on screen its own long-poll keeps this fresh.
+window._menorahInfo = null;
+function fetchMenorahInfo(){
+  if (!IS_LOCAL) return;
+  if (document.hidden || isSleeping()) return;
+  if (window.Menorah && Menorah.running()) return;
+  fetch('/api/menorah', { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (m) { if (m) { window._menorahInfo = m; applyWallConfig(); } })
+    .catch(function () { /* keep the last answer */ });
+}
+fetchMenorahInfo();
+setInterval(fetchMenorahInfo, 10 * 60 * 1000);
 fetchWallConfig();
 // 2s, not 20s: a mode change picked on the Wall Board controller should show on
 // the wall almost immediately ("switching modes should be instant", Jeff
