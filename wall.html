@@ -4312,12 +4312,21 @@
      (~/apps/menorah, :5019) lights a candle when a hand covers it in the
      camera picture. This page only DRAWS what /api/menorah says: tonight's
      candles, which are lit, and the geometry (`layout`), which is the one copy
-     shared with the camera watcher. Full screen like Frame; picked on the Wall
-     Board ("Menorah"), and auto shows it on Hanukkah evenings when everyone is
-     home (see autoMain).
-     DON'T animate anything over a candle BODY: the watcher reads "something
-     darker over the candle" as a touch. Flames, glows and sparks sit above the
-     wick and only ever add light, which it ignores. -->
+     shared with the camera watcher.
+     Three ways onto the screen (Jeff, 2026-11-29, second pass):
+       * a LIGHTING SESSION Jeff starts on the Wall Board takes the whole screen
+         (`takeover` in the state) with tonight's candles unlit; every touch
+         lights the next candle in the traditional order: a match lights the
+         shamash, then the shamash lifts out, floats over (the view zooms in on
+         it) and lights each candle, newest first. It hands the screen back
+         ~2 min after the last candle;
+       * during Hanukkah it takes every MENORAH_EVERY-th turn of the artwork
+         rotation (full screen in Frame, in the map card in art mode), lit for
+         tonight;
+       * "Menorah" picked on the Wall Board pins it, lit.
+     The camera ignores frames while an animation plays, and it only ever
+     looks for "something darker over a candle": flames, glows and sparks only
+     add light. Keep anything else that moves OFF the candle bodies. -->
 <style>
   #menorahMode { display: none; }
   body.menorah-mode #menorahMode {
@@ -4325,8 +4334,16 @@
     background-color: #070c2b;
   }
   body.menorah-mode > *:not(#menorahMode) { display: none !important; }
+  /* Its turn among the artwork in art mode: inside the map card, over the
+     picture (Menorah.show('panel') moves #menorahMode in there). */
+  body.men-in-art #mapCard > #menorahMode {
+    display: block; position: absolute; inset: 0; z-index: 8; overflow: hidden;
+    border-radius: inherit; background-color: #070c2b;
+  }
+  /* transform-origin 0 0: Menorah's setZoom() builds the whole transform
+     (fit + zoom) from the top-left corner. */
   #menStage { position: absolute; left: 50%; top: 50%; width: 930px; height: 539px;
-              transform: translate(-50%, -50%); }
+              transform-origin: 0 0; transform: translate(-50%, -50%); }
   #menStage canvas { position: absolute; left: 0; top: 0; width: 930px; height: 539px; }
   #menSub {
     position: absolute; left: 0; right: 0; top: 101px; text-align: center;
@@ -4353,14 +4370,13 @@
 <script>
 window.Menorah = (function () {
   'use strict';
-  var W = 930, H = 539;
+  var W = 930, H = 539, SH = 4;
   var root, stage, bg, fx, bctx, fctx, subEl;
-  var RB = 1, RF = 1;                 // backing pixels per CSS px: background, effects
-  var running = false, raf = 0, lastDraw = 0;
-  var st = null, gen = null, pollTimer = 0, pollCtl = null, lastPollOk = 0, watchdog = 0;
-  var litAt = {}, celebrateAt = 0, bgKey = '', sprites = null, byP = {};
-  var fpsN = 0, fpsT0 = 0, fps = 0;
-  var msg = '';
+  var RB = 1, RF = 1, K = 1, ready = false;
+  var where = null, raf = 0, lastDraw = 0, lastTransform = '';
+  var st = null, gen = null, pollTimer = 0, pollCtl = null, lastPollOk = 0, started = false;
+  var anims = [], seenAnim = 0, litAt = {}, celebrateAt = 0, bgKey = '', sprites = null, byP = {};
+  var fpsN = 0, fpsT0 = 0, fps = 0, msg = '';
   var HEADLESS = /HeadlessChrome/.test(navigator.userAgent);
   var GOLD = ['#c8902a', '#f6d77a', '#d9a640', '#f6d77a', '#c8902a'];
   // Stripe colour per holder (4 = the shamash). Light enough that the white of
@@ -4376,20 +4392,61 @@ window.Menorah = (function () {
     };
   }
 
-  function sizeAll() {
-    var tvSim = document.documentElement.classList.contains('tv-sim');
-    var k = tvSim ? 1 : Math.min(window.innerWidth / W, window.innerHeight / H) || 1;
-    stage.style.transform = 'translate(-50%, -50%) scale(' + k + ')';
-    var dpr = (window.devicePixelRatio || 1) * k;
-    RB = Math.min(2, dpr);
-    RF = Math.min(1.5, dpr);
+  // Canvases are sized ONCE (re-allocating them froze the stick for ~2 s in
+  // the fish tank); moving between full screen and the art panel only
+  // changes the CSS scale K.
+  function setup() {
+    if (ready) return;
+    root = document.getElementById('menorahMode'); stage = document.getElementById('menStage');
+    bg = document.getElementById('menBg'); fx = document.getElementById('menFx');
+    subEl = document.getElementById('menSub');
+    bctx = bg.getContext('2d'); fctx = fx.getContext('2d');
+    var dpr = window.devicePixelRatio || 1;
+    RB = Math.min(2, dpr); RF = Math.min(1.5, dpr);
     bg.width = Math.round(W * RB); bg.height = Math.round(H * RB);
     fx.width = Math.round(W * RF); fx.height = Math.round(H * RF);
     sprites = makeSprites();
-    bgKey = '';
+    ready = true;
+  }
+
+  function fit() {
+    K = Math.min(root.clientWidth / W, root.clientHeight / H) || 1;
+    lastTransform = '';
+    setZoom(1, W / 2, H / 2);
+  }
+
+  // Zoom = scale z about stage point (zx, zy), which lands mid-screen.
+  function setZoom(z, zx, zy) {
+    var tr = 'translate(' + (-W * K / 2).toFixed(1) + 'px,' + (-H * K / 2).toFixed(1) + 'px) scale(' + K.toFixed(4) +
+      ') translate(' + W / 2 + 'px,' + H / 2 + 'px) scale(' + z.toFixed(4) + ') translate(' +
+      (-zx).toFixed(1) + 'px,' + (-zy).toFixed(1) + 'px)';
+    if (tr !== lastTransform) { stage.style.transform = tr; lastTransform = tr; }
   }
 
   // ---- static picture (redrawn only when tonight's candle set changes) ----
+  // One candle body with its spiral stripes and wick, top-left at (x0, top).
+  function candleBody(c, x0, top, w, h, stripe) {
+    c.save();
+    c.beginPath();
+    if (c.roundRect) c.roundRect(x0, top, w, h + 2, [4, 4, 1, 1]);
+    else c.rect(x0, top, w, h + 2);
+    c.fillStyle = '#f7f9ff'; c.fill();
+    c.clip();
+    c.fillStyle = stripe;
+    for (var yy = top - 30; yy < top + h + 30; yy += 19) {
+      c.beginPath();
+      c.moveTo(x0 - 2, yy); c.lineTo(x0 + w + 2, yy - 12);
+      c.lineTo(x0 + w + 2, yy - 5); c.lineTo(x0 - 2, yy + 7); c.closePath(); c.fill();
+    }
+    var sh = c.createLinearGradient(x0, 0, x0 + w, 0);
+    sh.addColorStop(0, 'rgba(255,255,255,.22)'); sh.addColorStop(0.5, 'rgba(255,255,255,0)');
+    sh.addColorStop(1, 'rgba(10,20,70,.16)');
+    c.fillStyle = sh; c.fillRect(x0, top, w, h);
+    c.restore();
+    c.strokeStyle = '#2a2420'; c.lineWidth = 2.2; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(x0 + w / 2, top); c.lineTo(x0 + w / 2 + 0.6, top - 7); c.stroke();
+  }
+
   function goldGrad(c, x0, x1) {
     var g = c.createLinearGradient(x0, 0, x1, 0);
     for (var i = 0; i < GOLD.length; i++) g.addColorStop(i / (GOLD.length - 1), GOLD[i]);
@@ -4558,31 +4615,13 @@ window.Menorah = (function () {
     c.strokeRect(cx - 82, 524, 164, 7);
 
     // Candles (bodies are static: the camera watcher compares against them),
-    // then the cups in front of their feet.
+    // then the cups in front of their feet. The shamash is NOT drawn here: it
+    // lifts out and flies, so it lives on the effects canvas.
     var present = {};
     (st.candles || []).forEach(function (q) { present[q] = 1; });
     L.forEach(function (d) {
-      if (!present[d.p]) return;
-      var x0 = d.x - d.w / 2;
-      c.save();
-      c.beginPath();
-      if (c.roundRect) c.roundRect(x0, d.top, d.w, d.base - d.top + 2, [4, 4, 1, 1]);
-      else c.rect(x0, d.top, d.w, d.base - d.top + 2);
-      c.fillStyle = '#f7f9ff'; c.fill();
-      c.clip();
-      c.fillStyle = STRIPE[d.p];
-      for (var yy = d.top - 30; yy < d.base + 30; yy += 19) {
-        c.beginPath();
-        c.moveTo(x0 - 2, yy); c.lineTo(x0 + d.w + 2, yy - 12);
-        c.lineTo(x0 + d.w + 2, yy - 5); c.lineTo(x0 - 2, yy + 7); c.closePath(); c.fill();
-      }
-      var sh = c.createLinearGradient(x0, 0, x0 + d.w, 0);
-      sh.addColorStop(0, 'rgba(255,255,255,.22)'); sh.addColorStop(0.5, 'rgba(255,255,255,0)');
-      sh.addColorStop(1, 'rgba(10,20,70,.16)');
-      c.fillStyle = sh; c.fillRect(x0, d.top, d.w, d.base - d.top);
-      c.restore();
-      c.strokeStyle = '#2a2420'; c.lineWidth = 2.2; c.lineCap = 'round';
-      c.beginPath(); c.moveTo(d.x, d.top); c.lineTo(d.x + 0.6, d.top - 7); c.stroke();
+      if (!present[d.p] || d.p === SH) return;
+      candleBody(c, d.x - d.w / 2, d.top, d.w, d.base - d.top, STRIPE[d.p]);
     });
     L.forEach(function (d) {
       var cw = d.w + 16;
@@ -4602,7 +4641,7 @@ window.Menorah = (function () {
     gelt(c, 768, 514, 12); gelt(c, 797, 520, 11); gelt(c, 786, 499, 10); gelt(c, 902, 518, 10);
   }
 
-  // ---- sprites (flame + glow), made once per canvas size ----
+  // ---- sprites (flame, glow, the shamash itself), made once ----
   function makeSprites() {
     function cv(w, h) { var e = document.createElement('canvas'); e.width = Math.ceil(w * RF); e.height = Math.ceil(h * RF); return e; }
     var fw = 22, fh = 46;
@@ -4630,30 +4669,141 @@ window.Menorah = (function () {
     rg.addColorStop(0, 'rgba(255, 214, 120, .55)'); rg.addColorStop(0.35, 'rgba(255, 180, 70, .2)');
     rg.addColorStop(1, 'rgba(255, 160, 60, 0)');
     d.fillStyle = rg; d.fillRect(0, 0, gw, gw);
-    return { flame: f, fw: fw, fh: fh, glow: gl, gw: gw };
+
+    // The shamash, centred on its own canvas so it can be drawn rotated about
+    // its middle. 34 x 104 body + 7 px wick (layout from the server).
+    var sw = 34, shh = 104, pad = 10;
+    var sc = cv(sw + pad * 2, shh + pad * 2 + 8), e = sc.getContext('2d');
+    e.scale(RF, RF);
+    candleBody(e, pad, pad + 8, sw, shh, STRIPE[SH]);
+    return { flame: f, fw: fw, fh: fh, glow: gl, gw: gw, sham: sc, sw: sw + pad * 2, sh: shh + pad * 2 + 8,
+             scx: pad + sw / 2, scy: pad + 8 + shh / 2 };
   }
 
-  // ---- per frame ----
+  // ---- motion ----
+  function ease(u) { u = Math.max(0, Math.min(1, u)); return u * u * (3 - 2 * u); }
+  function easeOutBack(u) { var s = 1.7; u -= 1; return u * u * ((s + 1) * u + s) + 1; }
   function wobble(t, p) {
     var ph = p * 1.7;
     return Math.sin(t * 7.3 + ph) * 0.5 + Math.sin(t * 12.9 + ph * 2.1) * 0.3 + Math.sin(t * 23.1 + ph * 3.3) * 0.2;
   }
-  function easeOutBack(u) { var s = 1.7; u -= 1; return u * u * ((s + 1) * u + s) + 1; }
+  function lerpPose(a, b, u) { return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, rot: a.rot + (b.rot - a.rot) * u }; }
+  function arcPose(a, b, u) { var p = lerpPose(a, b, u); p.y -= 36 * Math.sin(Math.PI * u); return p; }
 
-  function nextToLight() {
-    if (!st) return null;
-    var lit = {}; st.lit.forEach(function (p) { lit[p] = 1; });
-    if (st.candles.indexOf(4) !== -1 && !lit[4]) return 4;      // the shamash first
-    for (var i = 0; i < st.candles.length; i++) {                // then newest (leftmost) first
-      var p = st.candles[i];
-      if (p !== 4 && !lit[p]) return p;
+  function home() {
+    var d = byP[SH];
+    return { x: d.x, y: (d.top + d.base) / 2, rot: 0, h: d.base - d.top };
+  }
+  // Wick tip relative to the shamash's centre, for a tilt of rot radians.
+  function wickOff(rot, h) { var r = h / 2 + 7; return { x: r * Math.sin(rot), y: -r * Math.cos(rot) }; }
+
+  // The shamash's lighting flight, in the animation's own seconds (scaled to
+  // the server's timing): lift out of its cup, arc over and tip toward the
+  // candle, touch its flame to the wick, come back and settle.
+  var FLY = { lift: 0.5, go: 1.5, dip: 1.8, hold: 2.3, back: 3.5, down: 4.0, total: 4.4, ign: 1.8 };
+  var MATCH = { inA: 0.25, inB: 0.95, ign: 1.0, outA: 1.45, total: 2.2 };
+
+  function shamashPose(a, now) {
+    var hm = home();
+    if (!a || a.kind !== 'shamash') return hm;
+    var d = byP[a.p];
+    var T = (now - a.start) / a.f;
+    var s = d.x < hm.x ? 1 : -1;               // come at it from the centre side
+    var rot = -s * 0.52;                       // ~30 degrees, top toward the candle
+    var off = wickOff(rot, hm.h);
+    var wt = d.top - 7;
+    var touch = { x: d.x + s * 10 - off.x, y: wt + 4 - off.y, rot: rot };
+    var dip = { x: d.x + s * 5 - off.x, y: wt + 7 - off.y, rot: rot };
+    var up = { x: hm.x, y: hm.y - 48, rot: 0 };
+    if (T < FLY.lift) return lerpPose(hm, up, ease(T / FLY.lift));
+    if (T < FLY.go) return arcPose(up, touch, ease((T - FLY.lift) / (FLY.go - FLY.lift)));
+    if (T < FLY.dip) return lerpPose(touch, dip, ease((T - FLY.go) / (FLY.dip - FLY.go)));
+    if (T < FLY.hold) return dip;
+    if (T < FLY.back) return arcPose(dip, up, ease((T - FLY.hold) / (FLY.back - FLY.hold)));
+    if (T < FLY.down) return lerpPose(up, hm, ease((T - FLY.back) / (FLY.down - FLY.back)));
+    return hm;
+  }
+
+  // The zoom follows the action: in on the way over, out on the way back.
+  function zoomFor(a, now) {
+    if (!a) return null;
+    var T = (now - a.start) / a.f, hm = home(), Z, zx, zy, e;
+    if (a.kind === 'shamash') {
+      var d = byP[a.p];
+      Z = Math.max(1, Math.min(1.9, W * 0.78 / (Math.abs(d.x - hm.x) + 170)));
+      zx = (d.x + hm.x) / 2; zy = 228;
+      e = T < 0.9 ? ease(T / 0.9) : (T < 3.3 ? 1 : 1 - ease((T - 3.3) / 1.0));
+    } else {
+      Z = 1.9; zx = hm.x; zy = 200;
+      e = T < 0.6 ? ease(T / 0.6) : (T < 1.6 ? 1 : 1 - ease((T - 1.6) / 0.6));
     }
-    return null;
+    return { z: 1 + (Z - 1) * e, x: W / 2 + (zx - W / 2) * e, y: H / 2 + (zy - H / 2) * e };
+  }
+
+  function current(now) {
+    var n = anims.length;
+    while (anims.length && now >= anims[0].end) anims.shift();
+    if (anims.length !== n) updateText();
+    return anims.length && now >= anims[0].start ? anims[0] : null;
+  }
+  // A candle being lit by an animation shows unlit until its flame catches.
+  function litNow(p, now) {
+    if (!st || st.lit.indexOf(p) === -1) return false;
+    for (var i = 0; i < anims.length; i++) if (anims[i].p === p && now < anims[i].ign) return false;
+    return true;
+  }
+
+  function drawFlame(c, x, y, p, t, grow, lean) {
+    var S = sprites, n = wobble(t, p), n2 = wobble(t * 0.8 + 3, p + 9);
+    c.globalAlpha = Math.min(1, grow) * (0.62 + 0.14 * n);
+    c.drawImage(S.glow, x - S.gw / 2, y - 18 - S.gw / 2, S.gw, S.gw);
+    c.globalAlpha = 1;
+    c.save();
+    c.translate(x, y + 3);
+    c.transform(1, 0, -0.07 * n2 + (lean || 0), 1, 0, 0);
+    c.scale(1.2 * grow * (1 + 0.05 * n2), 1.2 * grow * (1 + 0.09 * n));
+    c.drawImage(S.flame, -S.fw / 2, -S.fh, S.fw, S.fh);
+    c.restore();
+  }
+
+  function sparks(c, x, y, age) {
+    var u = age / 1000;
+    c.fillStyle = 'rgba(255, 236, 160,' + (1 - u).toFixed(2) + ')';
+    for (var i = 0; i < 12; i++) {
+      var a = -Math.PI / 2 + (i - 5.5) * 0.24, v = 34 + (i * 37 % 23);
+      c.beginPath();
+      c.arc(x + Math.cos(a) * v * u, y - 12 + Math.sin(a) * v * u + 30 * u * u, 1.8 * (1 - u) + 0.4, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  function drawMatch(c, a, now, wick) {
+    var T = (now - a.start) / a.f;
+    var far = { x: wick.x + 96, y: wick.y - 64 }, near = { x: wick.x + 6, y: wick.y + 1 };
+    var pos, alpha = 1;
+    if (T < MATCH.inA) { pos = far; alpha = T / MATCH.inA; }
+    else if (T < MATCH.inB) { var u = ease((T - MATCH.inA) / (MATCH.inB - MATCH.inA)); pos = { x: far.x + (near.x - far.x) * u, y: far.y + (near.y - far.y) * u }; }
+    else if (T < MATCH.outA) pos = near;
+    else { var v = ease((T - MATCH.outA) / (MATCH.total - 0.1 - MATCH.outA)); pos = { x: near.x + (far.x + 40 - near.x) * v, y: near.y + (far.y - near.y) * v }; alpha = 1 - v; }
+    c.save();
+    c.globalAlpha = Math.max(0, alpha);
+    c.strokeStyle = '#e8c48a'; c.lineWidth = 4; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(pos.x + 3, pos.y + 2); c.lineTo(pos.x + 3 + 44 * 0.77, pos.y + 2 + 44 * 0.64); c.stroke();
+    c.fillStyle = '#b3261e';
+    c.beginPath(); c.ellipse(pos.x + 1, pos.y + 1, 4.2, 3.4, 0.7, 0, Math.PI * 2); c.fill();
+    c.restore();
+    drawFlame(c, pos.x, pos.y - 1, 11, now / 1000, 0.55 * Math.max(0.05, alpha), 0);
+    if (T < 0.6) sparks(c, far.x, far.y + 10, T * 1000 / 0.6);
+  }
+
+  function nextHint() {
+    if (!st || !st.session || st.next_candle == null) return null;
+    return st.next_candle;
   }
 
   function frame(ts) {
     raf = requestAnimationFrame(frame);
-    if (document.hidden || document.body.classList.contains('sleeping')) return;
+    if (!where || document.hidden || document.body.classList.contains('sleeping')) return;
     if (ts - lastDraw < 32) return;                              // ~30 fps is plenty for a flame
     lastDraw = ts;
     fpsN++;
@@ -4662,8 +4812,9 @@ window.Menorah = (function () {
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, fx.width, fx.height);
     c.setTransform(RF, 0, 0, RF, 0, 0);
-    if (!st) return;
+    if (!st || !st.layout) return;
     if (st.calib) {
+      setZoom(1, W / 2, H / 2);
       c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
       if (st.calib === 'markers') {
         c.fillStyle = '#fff';
@@ -4672,74 +4823,83 @@ window.Menorah = (function () {
       return;
     }
     var now = Date.now(), t = now / 1000;
-    var lit = {}; st.lit.forEach(function (p) { lit[p] = 1; });
-    var nxt = nextToLight();
-    var S = sprites;
-    st.candles.forEach(function (p) {
-      var d = byP[p]; if (!d) return;
-      var wx = d.x + 0.6, wy = d.top - 6;
-      if (lit[p]) {
-        var age = now - (litAt[p] || 0);
-        var grow = age < 650 ? Math.max(0.05, easeOutBack(age / 650)) : 1;
-        var n = wobble(t, p), n2 = wobble(t * 0.8 + 3, p + 9);
-        c.globalAlpha = Math.min(1, grow) * (0.62 + 0.14 * n);
-        c.drawImage(S.glow, wx - S.gw / 2, wy - 18 - S.gw / 2, S.gw, S.gw);
-        c.globalAlpha = 1;
-        c.save();
-        c.translate(wx, wy + 3);
-        c.transform(1, 0, -0.07 * n2, 1, 0, 0);
-        c.scale(1.2 * grow * (1 + 0.05 * n2), 1.2 * grow * (1 + 0.09 * n));
-        c.drawImage(S.flame, -S.fw / 2, -S.fh, S.fw, S.fh);
-        c.restore();
-        if (age < 1000) {                                        // the strike: sparks off the wick
-          var u = age / 1000;
-          c.fillStyle = 'rgba(255, 236, 160,' + (1 - u).toFixed(2) + ')';
-          for (var i = 0; i < 12; i++) {
-            var a = -Math.PI / 2 + (i - 5.5) * 0.24, v = 34 + (i * 37 % 23);
-            c.beginPath();
-            c.arc(wx + Math.cos(a) * v * u, wy - 12 + Math.sin(a) * v * u + 30 * u * u, 1.8 * (1 - u) + 0.4, 0, Math.PI * 2);
-            c.fill();
-          }
-        }
-      } else if (p === nxt) {
-        // "Touch me": a twinkle where the flame will be (above the body).
-        var pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
-        var r = 6 + 3 * pulse, y = wy - 17;
-        c.globalAlpha = 0.45 + 0.5 * pulse;
-        c.fillStyle = '#fff7d6';
-        c.beginPath();
-        c.moveTo(wx, y - r); c.quadraticCurveTo(wx, y, wx + r, y); c.quadraticCurveTo(wx, y, wx, y + r);
-        c.quadraticCurveTo(wx, y, wx - r, y); c.quadraticCurveTo(wx, y, wx, y - r); c.fill();
-        c.globalAlpha = 1;
+    var a = current(now);
+    var zm = zoomFor(a, now);
+    if (zm) setZoom(zm.z, zm.x, zm.y); else setZoom(1, W / 2, H / 2);
+    // Ignitions happen in the middle of an animation: flame, sparks, a chime.
+    anims.forEach(function (x) {
+      if (!x.lit && now >= x.ign) {
+        x.lit = true; litAt[x.p] = x.ign;
+        chime(false);
+        if (x.final) { celebrateAt = now + 700; setTimeout(function () { chime(true); }, 700); }
       }
     });
-    var ca = now - celebrateAt;
-    if (celebrateAt && ca > 0 && ca < 8000) {                     // every candle lit: gelt + confetti
-      var fade = ca > 7000 ? (8000 - ca) / 1000 : 1;
-      var rr = rng(18);
-      for (var k = 0; k < 70; k++) {
-        var x = rr() * W, sp = 90 + rr() * 110, ph = rr() * 6.28, kind = rr();
-        var yy = -20 + (ca / 1000) * sp - rr() * 260;
-        if (yy < -20 || yy > H + 20) continue;
-        var xx = x + Math.sin(ph + ca / 600) * 14;
-        c.globalAlpha = fade;
-        if (kind < 0.4) {
-          c.fillStyle = '#f2c14e';
-          c.beginPath(); c.ellipse(xx, yy, 7, 7 * Math.abs(Math.cos(ph + ca / 300)) + 1, 0, 0, Math.PI * 2); c.fill();
-        } else {
-          c.fillStyle = kind < 0.7 ? '#79b4ff' : '#ffffff';
-          c.save(); c.translate(xx, yy); c.rotate(ph + ca / 400); c.fillRect(-4, -2, 8, 4); c.restore();
-        }
-      }
-      c.globalAlpha = 1;
+    var hint = a ? null : nextHint();
+    st.candles.forEach(function (p) {
+      if (p === SH) return;
+      var d = byP[p]; if (!d) return;
+      var wx = d.x + 0.6, wy = d.top - 6;
+      if (litNow(p, now)) {
+        var age = now - (litAt[p] || 0);
+        drawFlame(c, wx, wy, p, t, age < 650 ? Math.max(0.05, easeOutBack(age / 650)) : 1, 0);
+        if (age < 1000) sparks(c, wx, wy, age);
+      } else if (p === hint) twinkle(c, wx, wy - 17, t);
+    });
+    // The shamash: home in its cup, or in flight.
+    var S = sprites, ps = shamashPose(a, now), hm = home();
+    c.save();
+    c.translate(ps.x, ps.y); c.rotate(ps.rot);
+    c.drawImage(S.sham, -S.scx, -S.scy, S.sw, S.sh);
+    c.restore();
+    var wo = wickOff(ps.rot, hm.h), wk = { x: ps.x + wo.x, y: ps.y + wo.y };
+    if (st.candles.indexOf(SH) !== -1) {
+      if (litNow(SH, now)) {
+        var sage = now - (litAt[SH] || 0);
+        drawFlame(c, wk.x, wk.y + 1, SH, t, sage < 650 ? Math.max(0.05, easeOutBack(sage / 650)) : 1, -ps.rot * 0.25);
+        if (sage < 1000) sparks(c, wk.x, wk.y, sage);
+      } else if (hint === SH) twinkle(c, wk.x, wk.y - 11, t);
     }
+    if (a && a.kind === 'match') drawMatch(c, a, now, wk);
+    var ca = now - celebrateAt;
+    var allLit = st.candles.every(function (p) { return litNow(p, now); });
+    if (celebrateAt && ca > 0 && ca < 8000 && allLit) confetti(c, ca);
+  }
+
+  function twinkle(c, x, y, t) {
+    var pulse = 0.5 + 0.5 * Math.sin(t * 3.2), r = 7 + 3 * pulse;
+    c.globalAlpha = 0.45 + 0.5 * pulse;
+    c.fillStyle = '#fff7d6';
+    c.beginPath();
+    c.moveTo(x, y - r); c.quadraticCurveTo(x, y, x + r, y); c.quadraticCurveTo(x, y, x, y + r);
+    c.quadraticCurveTo(x, y, x - r, y); c.quadraticCurveTo(x, y, x, y - r); c.fill();
+    c.globalAlpha = 1;
+  }
+
+  function confetti(c, ca) {                                  // every candle lit: gelt + confetti
+    var fade = ca > 7000 ? (8000 - ca) / 1000 : 1;
+    var rr = rng(18);
+    for (var k = 0; k < 70; k++) {
+      var x = rr() * W, sp = 90 + rr() * 110, ph = rr() * 6.28, kind = rr();
+      var yy = -20 + (ca / 1000) * sp - rr() * 260;
+      if (yy < -20 || yy > H + 20) continue;
+      var xx = x + Math.sin(ph + ca / 600) * 14;
+      c.globalAlpha = fade;
+      if (kind < 0.4) {
+        c.fillStyle = '#f2c14e';
+        c.beginPath(); c.ellipse(xx, yy, 7, 7 * Math.abs(Math.cos(ph + ca / 300)) + 1, 0, 0, Math.PI * 2); c.fill();
+      } else {
+        c.fillStyle = kind < 0.7 ? '#79b4ff' : '#ffffff';
+        c.save(); c.translate(xx, yy); c.rotate(ph + ca / 400); c.fillRect(-4, -2, 8, 4); c.restore();
+      }
+    }
+    c.globalAlpha = 1;
   }
 
   // ---- text line under the title ----
-  function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+  var ORD = ['', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth'];
   function updateText() {
-    if (!subEl) return;
-    root.classList.toggle('calib', !!(st && st.calib));
+    if (!subEl || !st) return;
+    root.classList.toggle('calib', !!st.calib);
     if (msg) {
       subEl.className = 'msg';
       subEl.innerHTML = '';
@@ -4748,17 +4908,23 @@ window.Menorah = (function () {
       return;
     }
     subEl.className = '';
-    if (!st) { subEl.textContent = ''; return; }
-    var left = st.candles.length - st.lit.length;
     var a, b;
-    if (st.practice) {
+    if (anims.length && !st.session) {           // the last candle is still on its way
+      a = st.practice ? 'Practice' : 'The ' + ORD[st.night] + ' night';
+      b = 'Lighting the last candle';
+    } else if (st.session) {
+      a = st.practice ? 'Practice' : 'The ' + ORD[st.night] + ' night';
+      b = st.lit.length === 0 ? 'Touch the menorah to light the shamash'
+        : 'Touch the menorah to light the next candle';
+    } else if (st.takeover) {                    // just finished lighting
+      a = st.practice ? 'Practice menorah' : 'The ' + ORD[st.night] + ' night of Hanukkah';
+      b = 'All ' + st.candles.length + ' candles are lit!';
+    } else if (st.practice) {
       a = 'Practice menorah';
-      b = st.next ? 'Hanukkah starts ' + st.next.label + ' at sundown' : 'Touch a candle to light it';
-      if (left === 0) b = 'All the candles are lit!';
+      b = st.next ? 'Hanukkah starts ' + st.next.label + ' at sundown' : 'Happy Hanukkah';
     } else {
-      a = 'Night ' + st.night + ' of 8';
-      b = left === 0 ? 'All ' + plural(st.candles.length, 'candle') + ' are lit!'
-        : (st.lit.length === 0 ? 'Touch a candle to light it' : plural(left, 'candle') + ' left to light');
+      a = 'The ' + ORD[st.night] + ' night of Hanukkah';
+      b = 'Chag sameach';
     }
     subEl.textContent = '';
     subEl.appendChild(document.createTextNode(a));
@@ -4794,28 +4960,40 @@ window.Menorah = (function () {
     window._menorahInfo = s;
     byP = {};
     (s.layout ? s.layout.candles : []).forEach(function (d) { byP[d.p] = d; });
-    if (prev && prev.candles.join() === s.candles.join()) {
-      var fresh = s.lit.filter(function (p) { return prev.lit.indexOf(p) === -1; });
-      fresh.forEach(function (p) { litAt[p] = Date.now(); });
-      var all = s.candles.length > 0 && s.lit.length === s.candles.length;
-      if (fresh.length && all) { celebrateAt = Date.now() + 900; setTimeout(function () { chime(true); }, 900); }
-      else if (fresh.length) chime(false);
+    // Play each lighting the server announces, if we saw it happen (not on a
+    // reload halfway through one).
+    if (!prev) seenAnim = s.anim ? s.anim.id : 0;    // already over (or half over) when we loaded
+    if (s.anim && s.anim.id > seenAnim) {
+      var age = (s.now - s.anim.at) * 1000, secs = s.anim.secs * 1000;
+      if (age < secs) {
+        var startAt = Date.now() - age;
+        if (anims.length) startAt = Math.max(startAt, anims[anims.length - 1].end);
+        var spec = s.anim.kind === 'match' ? MATCH : FLY;
+        var f = s.anim.secs / spec.total;
+        anims.push({ p: s.anim.p, kind: s.anim.kind, start: startAt, f: f * 1000,
+                     ign: startAt + spec.ign * f * 1000, end: startAt + secs,
+                     final: !s.session && s.lit.length === s.candles.length });
+      }
+      seenAnim = s.anim.id;
     }
-    // Confetti only over a fully lit menorah: falling over unlit candles it
-    // would look like a hand to the camera watcher.
-    if (s.lit.length < s.candles.length) celebrateAt = 0;
+    if (prev && prev.session !== s.session && s.session) { anims = []; celebrateAt = 0; }
     var key = s.candles.join(',') + '|' + (s.layout ? 1 : 0);
-    if (key !== bgKey) { bgKey = key; drawBg(); }
+    if (ready && key !== bgKey) { bgKey = key; drawBg(); }
     updateText();
+    if (!prev || prev.takeover !== s.takeover || prev.hanukkah !== s.hanukkah) {
+      if (typeof applyWallConfig === 'function') applyWallConfig();
+    }
   }
 
-  // ---- long-poll: answers the moment a candle changes ----
-  function schedule(ms) { clearTimeout(pollTimer); if (running) pollTimer = setTimeout(poll, ms); }
+  // ---- long-poll, always on: a lighting session started from the Wall
+  // Board must take the screen at once, and the art rotation needs to know
+  // whether tonight is a Hanukkah night. vis=1 tells the camera watcher the
+  // menorah is on the screen right now. ----
+  function schedule(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
   function poll() {
-    if (!running) return;
     if (typeof IS_LOCAL !== 'undefined' && !IS_LOCAL) return;
-    if (typeof isSleeping === 'function' && isSleeping()) { schedule(15000); return; }
-    var url = '/api/menorah?wall=1' + (fps ? '&fps=' + fps : '') +
+    if (typeof isSleeping === 'function' && isSleeping()) { lastPollOk = Date.now(); schedule(15000); return; }
+    var url = '/api/menorah?wall=1&vis=' + (where ? 1 : 0) + (where && fps ? '&fps=' + fps : '') +
               (gen !== null && !HEADLESS ? '&wait=' + gen : '');
     var ctl = window.AbortController ? new AbortController() : null;
     pollCtl = ctl;
@@ -4833,48 +5011,48 @@ window.Menorah = (function () {
       })
       .catch(function () { clearTimeout(to); if (ctl === pollCtl) schedule(3000); });
   }
-
-  function start(el) {
-    if (running) return;
-    root = el; stage = document.getElementById('menStage');
-    bg = document.getElementById('menBg'); fx = document.getElementById('menFx');
-    subEl = document.getElementById('menSub');
-    bctx = bg.getContext('2d'); fctx = fx.getContext('2d');
-    running = true;
-    sizeAll();
-    if (st) { bgKey = ''; setState(st); } else drawBg();
-    gen = null;                        // first poll answers at once
+  function repoll() {
+    if (!started) return;
+    if (pollCtl) pollCtl.abort();
+    pollCtl = null;
+    schedule(0);
+  }
+  function init() {
+    if (started) return;
+    started = true;
     lastPollOk = Date.now();
     poll();
-    clearInterval(watchdog);
-    watchdog = setInterval(function () {
-      if (running && Date.now() - lastPollOk > 60000) { if (pollCtl) pollCtl.abort(); pollCtl = null; gen = null; lastPollOk = Date.now(); poll(); }
+    setInterval(function () {                     // watchdog: restart a dead loop
+      if (Date.now() - lastPollOk > 60000) { lastPollOk = Date.now(); gen = null; repoll(); }
     }, 30000);
+  }
+
+  // Put the menorah on screen: 'full' (its own full-screen layer), 'panel'
+  // (inside the map card, for its turn among the artwork) or null (hidden).
+  function show(w) {
+    w = w || null;
+    if (w === where) { if (w) fit(); return; }
+    where = w;
+    if (!w) { cancelAnimationFrame(raf); raf = 0; repoll(); return; }
+    setup();
+    var dest = w === 'panel' ? document.getElementById('mapCard') : document.body;
+    if (dest && root.parentNode !== dest) dest.appendChild(root);
+    fit();
+    if (st) { var key = st.candles.join(',') + '|1'; if (key !== bgKey) { bgKey = key; drawBg(); } updateText(); }
+    else drawBg();
     fpsT0 = performance.now(); fpsN = 0;
     cancelAnimationFrame(raf);
     raf = requestAnimationFrame(frame);
+    repoll();
   }
 
-  function stop() {
-    if (!running) return;
-    running = false;
-    cancelAnimationFrame(raf); clearTimeout(pollTimer); clearInterval(watchdog);
-    if (pollCtl) pollCtl.abort();
-    pollCtl = null;
-    // Tell the camera watcher the menorah is off the wall now, rather than
-    // when its abandoned long-poll times out.
-    if (typeof IS_LOCAL === 'undefined' || IS_LOCAL) {
-      fetch('/api/menorah?wall=1&bye=1', { cache: 'no-store' }).catch(function () {});
-    }
-  }
-
-  window.addEventListener('resize', function () { if (running) { sizeAll(); drawBg(); bgKey = st ? st.candles.join(',') + '|1' : ''; } });
+  window.addEventListener('resize', function () { if (where) fit(); });
 
   return {
-    start: start, stop: stop,
-    running: function () { return running; },
+    init: init, show: show,
+    showing: function () { return where; },
     fps: function () { return fps; },
-    message: function (text) { msg = text || ''; if (running) updateText(); },
+    message: function (text) { msg = text || ''; if (ready) updateText(); },
     state: function () { return st; }
   };
 })();
@@ -8721,15 +8899,6 @@ function autoMain(){
   // readable 'art' dashboard until 9 PM (isLateMode), unchanged.
   // everyoneHomeSettled(), not _everyoneHome: the last arrival has to have been
   // home for EVERYONE_HOME_SETTLE_MS before the dashboard gives way to Frame.
-  // Hanukkah (Jeff, 2026-11-29: "make it so the kids can light the menorah
-  // each day"): on the eight nights, from 4 PM, with everyone home, auto shows
-  // the menorah so nobody has to pick it on the Wall Board every evening (the
-  // morning reset puts the wall back on Auto each day). It wins over Frame and
-  // the evening map: everyone is home, so there is nobody left to track.
-  // menorah.service decides whether tonight is a Hanukkah night
-  // (fetchMenorahInfo below keeps _menorahInfo current).
-  if (window._menorahInfo && _menorahInfo.hanukkah && everyoneHomeSettled() &&
-      now.getHours() >= 16) return 'menorah';
   if (everyoneHomeSettled() && !weekend && now.getHours() >= 19) return 'frame';
   if (!everyoneHomeSettled() || inCommuteWindow()) return 'map';
   if (weekend && !isLateMode()) return 'art';
@@ -8757,38 +8926,47 @@ function moveTicker(toFrame){
 
 function applyWallConfig(){
   const mode = _wallCfg.main;
+  // A menorah lighting session started on the Wall Board owns the whole
+  // screen, whatever the mode, until the candles are lit (MENORAH block).
+  const mi = window._menorahInfo;
+  const takeover = !!(mi && mi.takeover);
   // Resolve auto to a real mode first, then apply exactly one of them. "art"
   // and "frame" stay hand-pickable and mean the same thing however they were
   // arrived at: art = artwork in the MAP SLOT with the rest of the dashboard
   // intact, frame = the whole screen.
-  const eff = mode === 'auto' ? autoMain() : mode;
-  const frame = eff === 'frame';
+  const eff = takeover ? 'menorah' : (mode === 'auto' ? autoMain() : mode);
+  // During Hanukkah the menorah takes turns with the artwork (armArtTimer):
+  // full screen in Frame, inside the map card in art mode.
+  const artish = eff === 'frame' || eff === 'art';
+  if (!artish) _menTurn = false;
+  const menFull = eff === 'menorah' || (_menTurn && eff === 'frame');
+  const menPanel = _menTurn && eff === 'art';
+  // Frame's "hide everything but me" rule would hide the menorah too.
+  const frame = eff === 'frame' && !menFull;
   // The fish tank is only ever hand-picked; autoMain() never returns it.
   const fish = eff === 'fish';
-  // The menorah is full screen like Frame (MENORAH block above). Hand-picked,
-  // or auto on Hanukkah evenings (autoMain).
-  const men = eff === 'menorah';
   // Frame implies show-art: same picture pipeline (ensureArt/renderArt paint
   // #frameImg once frame-mode is on), and frame-mode's CSS hides the rest
   // anyway. Kept as it was so an auto-Frame and a hand-picked Frame are
-  // literally the same state.
-  const want = frame || eff === 'art';
+  // literally the same state. Stays on through a menorah turn, so the art
+  // timer keeps running and the next picture follows it.
+  const want = artish;
   const wasShowing = document.body.classList.contains('show-art');
   const wasFrame = document.body.classList.contains('frame-mode');
   const wasFish = document.body.classList.contains('show-fish');
-  const wasMen = document.body.classList.contains('menorah-mode');
+  const wasMen = document.body.classList.contains('menorah-mode') ||
+                 document.body.classList.contains('men-in-art');
+  const men = menFull || menPanel;
   document.body.classList.toggle('frame-mode', frame);
   document.body.classList.toggle('show-art', !!want);
   document.body.classList.toggle('show-fish', fish);
-  document.body.classList.toggle('menorah-mode', men);
+  document.body.classList.toggle('menorah-mode', menFull);
+  document.body.classList.toggle('men-in-art', menPanel);
   if (fish !== wasFish && window.FishTank) {
     if (fish) FishTank.start(document.getElementById('fishPanel'));
     else FishTank.stop();
   }
-  if (men !== wasMen && window.Menorah) {
-    if (men) Menorah.start(document.getElementById('menorahMode'));
-    else Menorah.stop();
-  }
+  if (window.Menorah) Menorah.show(menFull ? 'full' : (menPanel ? 'panel' : null));
   if (frame !== wasFrame) { moveTicker(frame); placeCamOverlay(); }
   // Coming back to the MAP from art/frame: #hobokenMap was display:none, so
   // Leaflet could never lay it out and the tiles come up gray even though the
@@ -9066,12 +9244,30 @@ function nextArt(){
 // dwell is measured from when the picture actually appeared. While art is hidden
 // or the wall is asleep it re-arms WITHOUT advancing, so the roster is not burned
 // through behind a dark screen.
-function armArtTimer(){
+// Hanukkah (Jeff, 2026-11-29: "we can rotate it in during the holiday with
+// art"): every MENORAH_EVERY-th turn is the menorah, lit for tonight, for
+// MENORAH_TURN_MS. Not while a camera is up on the wall (the overlay would be
+// hidden under it).
+const MENORAH_EVERY = 3;
+const MENORAH_TURN_MS = 20000;
+var _menTurn = false, _artTurns = 0;   // var, not let: applyWallConfig() reads it and can run before this line
+function menorahTurnDue(){
+  _artTurns++;
+  const mi = window._menorahInfo;
+  return !!(mi && mi.hanukkah) && !camStreamOn && _artTurns % MENORAH_EVERY === 0;
+}
+function armArtTimer(ms){
   clearTimeout(_artTimer);
   _artTimer = setTimeout(function(){
-    if (document.body.classList.contains('show-art') && !document.hidden && !isSleeping()) nextArt();
-    else armArtTimer();
-  }, ART_DWELL_MS);
+    if (document.body.classList.contains('show-art') && !document.hidden && !isSleeping()) {
+      if (_menTurn) { _menTurn = false; applyWallConfig(); nextArt(); return; }
+      if (menorahTurnDue()) { _menTurn = true; applyWallConfig(); armArtTimer(MENORAH_TURN_MS); return; }
+      nextArt();
+    } else {
+      if (_menTurn) { _menTurn = false; applyWallConfig(); }
+      armArtTimer();
+    }
+  }, ms || ART_DWELL_MS);
 }
 
 function fetchWallConfig(){
@@ -9092,21 +9288,11 @@ function fetchWallConfig(){
     })
     .catch(function () { /* keep whatever we last applied */ });
 }
-// Is tonight a Hanukkah night? Asked of menorah.service (the one place that
-// knows the dates) every 10 minutes, so autoMain() can put the menorah up on
-// its own. While the menorah is on screen its own long-poll keeps this fresh.
-window._menorahInfo = null;
-function fetchMenorahInfo(){
-  if (!IS_LOCAL) return;
-  if (document.hidden || isSleeping()) return;
-  if (window.Menorah && Menorah.running()) return;
-  fetch('/api/menorah', { cache: 'no-store' })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (m) { if (m) { window._menorahInfo = m; applyWallConfig(); } })
-    .catch(function () { /* keep the last answer */ });
-}
-fetchMenorahInfo();
-setInterval(fetchMenorahInfo, 10 * 60 * 1000);
+// menorah.service is long-polled all the time (local only): a lighting
+// session started on the Wall Board has to take the screen at once, and the
+// art rotation needs to know whether tonight is a Hanukkah night. The module
+// keeps window._menorahInfo and calls applyWallConfig() when either changes.
+if (IS_LOCAL && window.Menorah) Menorah.init();
 fetchWallConfig();
 // 2s, not 20s: a mode change picked on the Wall Board controller should show on
 // the wall almost immediately ("switching modes should be instant", Jeff
@@ -9238,6 +9424,7 @@ async function pollCameraState(){
     // Automatic holds (motion, an approach) still need a person home; a manual
     // one does not — see above.
     if (st.active && (_anyoneHome || st.manual)){
+      if (_menTurn) { _menTurn = false; applyWallConfig(); }
       document.getElementById('camLabel').textContent = st.label || 'Camera';
       placeCamOverlay();
       ov.style.display = 'block'; startCamImg(st);
