@@ -1019,7 +1019,8 @@
   }
   .leaflet-tooltip.bus-tip::before { display: none; }
   /* NJT bus marker — NJTbus.png logo + load-colored arrow above (only
-     NY-bound 126s are drawn). Sizes are written inline by _busSvg() based on the
+     126s heading the commute's way are drawn: up to NYC before 3 PM, down to
+     Hoboken after). Sizes are written inline by _busSvg() based on the
      map-zoom-derived scale, so we just provide the layout primitives here
      (column flex, centered, body clipped to a circle). */
   .bus-marker .nbm-wrap {
@@ -6469,7 +6470,7 @@ function _slideTo(id, marker, lat, lon) {
 let _tileMarkers = {};
 let _homeMarker = null;
 let _lastBuses = [];  // proxy's full list (126 + 119), for personStatus() narrative
-let _shownBuses = []; // the subset renderBuses draws (NY-bound 126s)
+let _shownBuses = []; // the subset renderBuses draws (126s heading the commute's way)
 let _feedBuses = null; // live 126s from the Beelink's bus-feed; null = not fresh
 
 // Tile device display config — map the device name (as set in the Tile app)
@@ -7156,10 +7157,11 @@ function busLoadColor(passload) {
   return '#7090a0';
 }
 
-function _busSvg(arrowColor, scale) {
-  // NJT bus marker: NJTbus.png logo as the body, with a colored arrow above.
-  // Only NY-bound 126s are drawn (see renderBuses), so the arrow always
-  // points up; its color encodes passenger load (see busLoadColor). All
+function _busSvg(arrowColor, scale, down) {
+  // NJT bus marker: NJTbus.png logo as the body, with a colored arrow on its
+  // leading edge. Only 126s heading the commute's way are drawn (see
+  // renderBuses): NY-bound before 3 PM, arrow up above the body; Hoboken-bound
+  // after, arrow down below it. Its color encodes passenger load (see busLoadColor). All
   // sizes are written inline so the marker scales with map zoom —
   // _busIconScale() returns the factor (1.0 at zoom 15+, dropping to 0.4 at
   // zoom <= 11).
@@ -7168,13 +7170,13 @@ function _busSvg(arrowColor, scale) {
   const AH = Math.round(14 * scale);   // arrow height
   const arrow =
     '<svg class="nbm-arrow" width="' + W + '" height="' + AH + '" viewBox="0 0 26 14">' +
-      '<polygon points="13,1 1,13 25,13" fill="' + arrowColor + '"' +
+      '<polygon points="' + (down ? '1,1 25,1 13,13' : '13,1 1,13 25,13') + '" fill="' + arrowColor + '"' +
         ' stroke="rgba(20,30,40,0.8)" stroke-width="1" stroke-linejoin="round"/>' +
     '</svg>';
   const img = '<img src="NJTbus.png" class="nbm-body" alt=""' +
               ' style="width:' + W + 'px;height:' + W + 'px;">';
   return '<div class="nbm-wrap" style="width:' + W + 'px;height:' + (W + AH) + 'px;">' +
-         arrow + img + '</div>';
+         (down ? img + arrow : arrow + img) + '</div>';
 }
 
 // ── Which way is each bus going? Read from its movement, not its label ──
@@ -7307,12 +7309,20 @@ function mapBuses() {
   });
 }
 
-// Only the 126, and only NY-bound: Jeff's commute (2026-10-26, "I only need
-// to show 126 and only those going the direction of my commute"). Every 126
-// is still tracked, so one turning around at Hoboken Terminal appears as soon
-// as it heads north. _lastBuses (set by the locations poll) keeps the FULL
+// Only the 126, and only the commute's direction (2026-10-26, "I only need
+// to show 126 and only those going the direction of my commute"): NY-bound
+// until 3 PM, Hoboken-bound from 3 PM on (Jeff, 2026-12-01: the evening map
+// was still showing buses to NYC). Every 126 is still tracked either way, so
+// one that turns around at a terminal appears as soon as it heads the right
+// way, and the switch at 3 needs no warm-up. A bus whose direction is still
+// unknown (null) is drawn in neither half of the day. _lastBuses (set by the locations poll) keeps the FULL
 // proxy list on purpose: the "on 126" / "on 119" riding status reads it and
 // has to work in either direction.
+const BUS_HOME_HOUR = 15;   // from 3 PM the commute runs home: show Hoboken-bound
+function busWantNYC(now) {
+  return new Date(now).getHours() < BUS_HOME_HOUR;
+}
+
 function renderBuses(buses) {
   if (!_hobokenMap) return;
   const scale = _busIconScale();
@@ -7323,15 +7333,16 @@ function renderBuses(buses) {
   const now = Date.now();
   _pruneBusTrack(now);
   const shown = [];
+  const wantNYC = busWantNYC(now);
   for (const b of buses || []) {
-    if (b.route !== '126' || busToNYC(b, now) !== true) continue;
+    if (b.route !== '126' || busToNYC(b, now) !== wantNYC) continue;
     shown.push(b);
     const key = 'bus_' + (b.vehicle_id || (b.route + '_' + b.lat.toFixed(4) + '_' + b.lon.toFixed(4)));
     seen.add(key);
     const arrowColor = busLoadColor(b.passload);
     const icon = L.divIcon({
       className: 'bus-marker',
-      html: _busSvg(arrowColor, scale),
+      html: _busSvg(arrowColor, scale, !wantNYC),
       iconSize: [W, H],
       iconAnchor: [Math.round(W / 2), Math.round(H / 2)],
     });
@@ -7524,7 +7535,7 @@ function applyMapFrame(frame) {
   if (frame.mode === 'home')    { _smoothZoomTo([HOME.lat, HOME.lon], 15); return; }
   let pts, opts;
   if (frame.mode === 'approach') {
-    // Also include any approaching NY-bound bus that's within ~3 mi of home
+    // Also include any drawn bus (the commute's direction) within ~3 mi of home
     // so the map auto-frames "Jeff + the bus he's about to catch" together.
     const nearbyBuses = (_shownBuses || []).filter(function (b) {
       return b && b.lat && b.lon && distMi(HOME, b) <= NEAR_HOME_RADIUS_MI;
