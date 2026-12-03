@@ -803,9 +803,11 @@
 
   .cal-event.all-day .cal-event-time { color: #9a9aa8; }
 
-  /* Juno's uncleared poop (Jeff, 2026-11-17; reworked 2026-11-25): while
-     juno-yard has an open spot, the newest one's Telegram photo fills the
-     whole calendar card, with no text but the date and the time she pooped.
+  /* Juno's uncleared poop (Jeff, 2026-11-17; reworked 2026-11-25 and
+     2026-12-03): while juno-yard has an open spot, the newest one's Telegram
+     photo fills the calendar card BELOW the TODAY header, so today's date and
+     the clock stay big at the top (_fitJunoPhoto() sets the overlay's top),
+     with only the poop's time, small, at the bottom.
      It holds the card for the first 5 minutes after the poop, then takes 30 s
      turns with the calendar (junoRotate()). It is an overlay on the card,
      outside #calEvents, so the calendar under it never re-renders or re-trims
@@ -818,7 +820,7 @@
     inset: 0;
     z-index: 2;
     overflow: hidden;
-    border-radius: inherit;
+    border-radius: 0 0 14px 14px;   /* the card's corners; its top meets the header */
     background: #15151c;
   }
   #calCard.juno-turn .cal-juno { display: block; }
@@ -831,21 +833,16 @@
     height: 100%;
     object-fit: cover;
   }
-  .cal-juno-head {
+  .cal-juno-time {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    column-gap: 10px;
-    padding: 22px 12px 9px;
-    background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.55) 45%, rgba(0,0,0,.75));
+    padding: 14px 12px 7px;
+    background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.6) 60%);
     color: #fff;
-    font-size: 1.15rem;
-    font-weight: 700;
-    text-transform: uppercase;
+    font-size: var(--fs-label);
+    font-weight: 600;
     white-space: nowrap;
     text-shadow: 0 1px 3px rgba(0,0,0,.85);
   }
@@ -8452,6 +8449,7 @@ function _autoFitTodayHeader() {
   header.innerHTML = today.toLocaleDateString('en-US', chosen).toUpperCase() + timeHtml;
   const restored = header.querySelector('.cal-header-time');
   if (restored) restored.textContent = realTime;
+  _fitJunoPhoto();   // the Juno photo sits just under this header
 }
 
 // ============================================================
@@ -8464,9 +8462,10 @@ function _autoFitTodayHeader() {
 // OWN origin (stick + tailnet + loopback, like /camfeed), so this runs
 // IS_LOCAL only. The wall never marks a spot picked.
 // Jeff 2026-11-25: the picture is the SAME photo he gets on Telegram (the yard
-// view with her ring, `alert` per spot), filling the card, with no text but
-// the date and the time she pooped; a new poop holds the card for its first
-// 5 minutes, then takes 30 s turns with the calendar. (Before: 11-19 to 11-21
+// view with her ring, `alert` per spot), filling the card; a new poop holds
+// the card for its first 5 minutes, then takes 30 s turns with the calendar.
+// Jeff 2026-12-03: don't cover today's date and time; keep them large at the
+// top and show the poop's time small at the bottom. (Before: 11-19 to 11-21
 // her squat close-up, then the live yard zoomed around rings drawn here.)
 const JUNO_POLL_MS = 20000;          // a new poop is up within 20 s of its alert
 const JUNO_TURN_MS = 30000;          // Jeff: calendar and Juno take 30 s turns
@@ -8545,18 +8544,14 @@ function renderJuno() {
     ? s.alert : '/api/juno/yard.jpg?t=' + Date.now();
   const d = new Date(s.ts * 1000);
   const h = d.getHours();
-  const head = document.createElement('div');
-  head.className = 'cal-juno-head';
-  const day = document.createElement('span');
-  day.textContent = d.toLocaleDateString('en-US',
-    { weekday: 'short', month: 'short', day: 'numeric' });
-  const time = document.createElement('span');
-  time.textContent = (h % 12 || 12) + ':' + String(d.getMinutes()).padStart(2, '0') +
-    ' ' + (h >= 12 ? 'PM' : 'AM');
-  head.appendChild(day);
-  head.appendChild(time);
+  const time = document.createElement('div');
+  time.className = 'cal-juno-time';
+  // Just the time; a poop left from an earlier day also says which day.
+  time.textContent = (d.toDateString() === new Date().toDateString() ? ''
+    : d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ') +
+    (h % 12 || 12) + ':' + String(d.getMinutes()).padStart(2, '0') + ' ' + (h >= 12 ? 'PM' : 'AM');
   box.appendChild(img);
-  box.appendChild(head);
+  box.appendChild(time);
   _fitJunoPhoto();
 }
 
@@ -8567,16 +8562,31 @@ function junoSpotXY(s) {
           Math.min(Math.max(s.y, v[1] + JUNO_RING_R), v[3] - JUNO_RING_R)];
 }
 
-// "Fill the panel": the photo is wider than the card, so it is cover-cropped,
+// The overlay starts just under the TODAY header (date + clock), which stays
+// on screen (Jeff 2026-12-03). Measured off the header, which is laid out even
+// while the overlay is hidden; with no header yet it covers the whole card.
+function _junoTop(card) {
+  const head = document.querySelector('#calEvents .cal-day-header.is-today');
+  if (!head) return 0;
+  const top = head.getBoundingClientRect().bottom - card.getBoundingClientRect().top;
+  return top > 0 && top < card.clientHeight / 2 ? Math.round(top) + 4 : 0;
+}
+
+// "Fill the panel": the photo is wider than the space, so it is cover-cropped,
 // and this slides the crop so the rings stay in view: centred on all the open
-// spots when they fit, else on the newest (the red ring). Sized off the card,
-// which is the overlay's box even while the calendar turn hides it.
+// spots when they fit, else on the newest (the red ring). Sized off the card
+// less the header, which is the overlay's box even while the calendar turn
+// hides it.
 function _fitJunoPhoto() {
   const card = document.getElementById('calCard');
+  const box = document.getElementById('calJuno');
   const img = document.querySelector('#calJuno img');
   const n = junoNewest();
-  if (!card || !img || !n) return;
-  const W = card.clientWidth, H = card.clientHeight;
+  if (!card || !box || !img || !n) return;
+  const top = _junoTop(card);
+  box.style.top = top + 'px';
+  box.style.borderTopLeftRadius = box.style.borderTopRightRadius = top ? '0' : '14px';
+  const W = card.clientWidth, H = card.clientHeight - top;
   const v = _junoView, vw = v[2] - v[0], vh = v[3] - v[1];
   if (!(W > 0 && H > 0 && vw > 0 && vh > 0)) return;
   const ar = (img.naturalWidth && img.naturalHeight)
