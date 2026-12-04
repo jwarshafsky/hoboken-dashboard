@@ -4631,12 +4631,9 @@ window.Menorah = (function () {
       c.fillStyle = 'rgba(255, 244, 196, .6)'; c.fillRect(d.x - cw / 2 + 2, d.base + 1, cw - 4, 2);
     });
 
-    // Dreidels and gelt in the corners.
-    dreidel(c, 62, 462, 44, -0.22, '#3f7cf0', '#1d3f97', 'נ');
-    dreidel(c, 150, 492, 30, 0.32, '#e6ecf8', '#9aa6bd', 'ג', '#1d3f97');
-    dreidel(c, 866, 466, 42, 0.2, '#79b4ff', '#2c64d8', 'ה');
+    // Gelt in the corners. The dreidels are on the effects layer (they spin).
     gelt(c, 34, 515, 11); gelt(c, 232, 515, 10);
-    gelt(c, 768, 514, 12); gelt(c, 797, 520, 11); gelt(c, 786, 499, 10); gelt(c, 902, 518, 10);
+    gelt(c, 752, 516, 12); gelt(c, 778, 522, 11); gelt(c, 765, 500, 10); gelt(c, 904, 520, 10);
   }
 
   // ---- sprites (flame, glow, the shamash itself), made once ----
@@ -4794,6 +4791,151 @@ window.Menorah = (function () {
     if (T < 0.6) sparks(c, far.x, far.y + 10, T * 1000 / 0.6);
   }
 
+  // ---- dreidels (Jeff, 2026-12-04: "if you touch a dreidel they spin") ----
+  // On the effects layer so they can spin. WHERE they are comes from the
+  // server's layout (the camera watches the same spots); the server also says
+  // which letter each one rests on and announces spins (played if seen live).
+  // At rest a dreidel must look the same before and after a spin apart from
+  // its letter: the camera compares its outline with a reference.
+  var DSTYLE = [{ rot: -0.22, face: '#3f7cf0', side: '#1d3f97' },
+                { rot: 0.32, face: '#e6ecf8', side: '#9aa6bd', ink: '#1d3f97', lx: -44 },  // label leans left, clear of its neighbour's
+                { rot: 0.2, face: '#79b4ff', side: '#2c64d8' }];
+  var DDEF = [{ i: 0, x: 70, y: 412, s: 44 }, { i: 1, x: 806, y: 488, s: 32 }, { i: 2, x: 870, y: 462, s: 42 }];
+  var DLET = ['נ', 'ג', 'ה', 'ש'];                   // nun gimel hei shin
+  var DREST = { 0: 'נ', 1: 'ג', 2: 'ה' };
+  var DSAY = { 'נ': ['Nun!', 'nothing'], 'ג': ['Gimel!', 'take it all!'],
+               'ה': ['Hei!', 'take half'], 'ש': ['Shin!', 'put one in'] };
+  var DTURNS = 40;                     // quarter turns in a spin (10 whole turns)
+  var dSpr = {}, dPlay = {}, seenSpin = null;
+
+  function dSprite(key, w, h, ox, oy, draw) {
+    if (dSpr[key]) return dSpr[key];
+    var e = document.createElement('canvas');
+    e.width = Math.ceil(w * RF); e.height = Math.ceil(h * RF);
+    var c = e.getContext('2d');
+    c.scale(RF, RF); c.translate(ox, oy); draw(c);
+    return (dSpr[key] = { img: e, w: w, h: h, ox: ox, oy: oy });
+  }
+  // One face (s wide, from y = -s/2 to 0.38 s), lit (front) or in shade (side).
+  function dFace(i, s, letter, shade) {
+    var sty = DSTYLE[i] || DSTYLE[0];
+    return dSprite('f' + i + letter + (shade ? 'd' : ''), s + 4, s * 0.88 + 4, s / 2 + 2, s / 2 + 2, function (c) {
+      var g = c.createLinearGradient(-s * 0.5, 0, s * 0.5, 0);
+      g.addColorStop(0, shade ? sty.side : sty.face); g.addColorStop(0.55, shade ? sty.side : sty.face);
+      g.addColorStop(1, sty.side);
+      c.fillStyle = g;
+      c.beginPath();
+      if (c.roundRect) c.roundRect(-s * 0.5, -s * 0.5, s, s * 0.88, s * 0.1);
+      else c.rect(-s * 0.5, -s * 0.5, s, s * 0.88);
+      c.fill();
+      c.strokeStyle = 'rgba(255,255,255,.35)'; c.lineWidth = 1.2; c.stroke();
+      c.fillStyle = sty.ink || '#fff';
+      if (shade) c.globalAlpha = 0.75;
+      c.font = '700 ' + Math.round(s * 0.62) + 'px "Noto Sans Hebrew", "Noto Sans", Arial, sans-serif';
+      c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.fillText(letter, 0, -s * 0.06);
+    });
+  }
+  function dParts(i, s) {                // handle + point (round, so they don't change as it turns)
+    var sty = DSTYLE[i] || DSTYLE[0];
+    return dSprite('p' + i, s + 4, s * 1.72 + 4, s / 2 + 2, s * 0.8 + 2, function (c) {
+      c.fillStyle = sty.side;
+      c.fillRect(-s * 0.07, -s * 0.78, s * 0.14, s * 0.32);
+      c.beginPath();
+      c.moveTo(-s * 0.5, s * 0.35); c.lineTo(s * 0.5, s * 0.35); c.lineTo(0, s * 0.9); c.closePath();
+      c.fill();
+    });
+  }
+  function dDraw(c, spr, cx, f) {        // a sprite squeezed to width f, centred on cx
+    c.drawImage(spr.img, cx - spr.ox * f, -spr.oy, spr.w * f, spr.h);
+  }
+
+  // Pose of a spinning dreidel: it hops up, spins fast and slows down,
+  // wobbling more as it slows, then tips over onto the landed letter.
+  function dPose(p, now, rot) {
+    var S = p.secs * 1000, tau = Math.min(S, now - p.start), u = tau / S, FALL = 0.84;
+    var q, tilt, lift;
+    var up = Math.min(1, tau / 300), upE = 1 - (1 - up) * (1 - up);
+    if (u < FALL) {
+      var w = u / FALL;
+      q = p.turns * (1 - Math.pow(1 - w, 2.4));
+      var amp = 0.03 + 0.26 * w * w;
+      tilt = rot * (1 - upE) + amp * Math.sin(tau / 1000 * Math.PI * 2 * (1.6 + 2.4 * (1 - w)));
+      lift = -13 * upE + 1.6 * Math.sin(tau / 85) * (1 - w);
+    } else {
+      var f = (u - FALL) / (1 - FALL), e = easeOutBack(f);
+      var amp0 = 0.29, t0 = FALL * S;
+      var tilt0 = amp0 * Math.sin(t0 / 1000 * Math.PI * 2 * 1.6);
+      q = p.turns;
+      tilt = tilt0 + (rot - tilt0) * e;
+      lift = -13 * (1 - Math.min(1, f * 1.6));
+    }
+    return { q: q, tilt: tilt, lift: lift, done: tau >= S };
+  }
+
+  function drawDreidels(c, now) {
+    var L = (st && st.layout && st.layout.dreidels) || DDEF;
+    var rest = (st && st.dreidels) || DREST;
+    L.forEach(function (d) {
+      var i = d.i, s = d.s, sty = DSTYLE[i] || DSTYLE[0], p = dPlay[i];
+      var pose = p ? dPose(p, now, sty.rot) : { q: 0, tilt: sty.rot, lift: 0 };
+      if (p && pose.done && !p.landed) {
+        p.landed = now; chime(p.to === 'ג');                     // gimel: the big chime
+      }
+      // shadow on the table: smaller while it's in the air
+      var sh = 1 + pose.lift / 40;
+      c.fillStyle = 'rgba(0,0,0,.28)';
+      c.beginPath(); c.ellipse(d.x + 3, d.y + s * 0.98, s * 0.42 * sh, s * 0.08 * sh, 0, 0, Math.PI * 2); c.fill();
+      c.save();
+      c.translate(d.x, d.y + pose.lift); c.rotate(pose.tilt);
+      dDraw(c, dParts(i, s), 0, 1);
+      var k = Math.floor(pose.q + 0.5), phi = (pose.q - k) * Math.PI / 2;
+      var start = p ? DLET.indexOf(p.from) : DLET.indexOf(rest[i] || DREST[i]);
+      if (start < 0) start = 0;
+      var letter = function (kk) { return DLET[((start + kk) % 4 + 4) % 4]; };
+      if (Math.abs(phi) > 0.01) {      // the next face round, in shade
+        var sk = phi > 0 ? k + 1 : k - 1, sx = (phi > 0 ? -1 : 1) * s / 2 * Math.cos(phi);
+        dDraw(c, dFace(i, s, letter(sk), true), sx, Math.abs(Math.sin(phi)));
+      }
+      dDraw(c, dFace(i, s, letter(k), false), s / 2 * Math.sin(phi), Math.cos(phi));
+      c.restore();
+      if (p && p.landed) {
+        var age = now - p.landed;
+        if (age < 1000) sparks(c, d.x, d.y - s * 0.55, age);
+        if (age < 2800) dSay(c, d, p.to, age);
+        else delete dPlay[i];
+      }
+    });
+  }
+
+  // "ג Gimel! take it all!" over the dreidel for a moment. Kept off the
+  // candle bodies (the camera reads anything darker over a candle as a hand).
+  function dSay(c, d, letter, age) {
+    var say = DSAY[letter]; if (!say) return;
+    var a = age < 2200 ? 1 : 1 - (age - 2200) / 600, pop = Math.min(1, age / 180);
+    c.save();
+    c.font = '700 17px "Noto Sans Hebrew", "Noto Sans", Arial, sans-serif';
+    var t1 = letter + ' ' + say[0], w1 = c.measureText(t1).width;
+    c.font = '600 12px "Noto Sans", Arial, sans-serif';
+    var w2 = c.measureText(say[1]).width;
+    var bw = Math.max(w1, w2) + 16, bh = 42;
+    var cx = d.x + ((DSTYLE[d.i] || {}).lx || 0), top = d.y - d.s * 0.8 - bh - 8;
+    if (d.x < 200) cx = Math.min(d.x, 104 - bw / 2);                 // stay left of candle 0
+    cx = Math.max(bw / 2 + 4, Math.min(W - bw / 2 - 4, cx));
+    c.globalAlpha = Math.max(0, a);
+    c.translate(cx, top + bh / 2); c.scale(0.6 + 0.4 * pop, 0.6 + 0.4 * pop);
+    c.fillStyle = 'rgba(255, 247, 214, .95)';
+    c.beginPath();
+    if (c.roundRect) c.roundRect(-bw / 2, -bh / 2, bw, bh, 10); else c.rect(-bw / 2, -bh / 2, bw, bh);
+    c.fill();
+    c.fillStyle = '#1d3f97'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.font = '700 17px "Noto Sans Hebrew", "Noto Sans", Arial, sans-serif';
+    c.fillText(t1, 0, -8);
+    c.font = '600 12px "Noto Sans", Arial, sans-serif';
+    c.fillText(say[1], 0, 11);
+    c.restore();
+  }
+
   function nextHint() {
     if (!st || !st.session || st.next_candle == null) return null;
     return st.next_candle;
@@ -4832,6 +4974,7 @@ window.Menorah = (function () {
         if (x.final) { celebrateAt = now + 700; setTimeout(function () { chime(true); }, 700); }
       }
     });
+    drawDreidels(c, now);
     var hint = a ? null : nextHint();
     st.candles.forEach(function (p) {
       if (p === SH) return;
@@ -4961,6 +5104,23 @@ window.Menorah = (function () {
     // Play each lighting the server announces, if we saw it happen (not on a
     // reload halfway through one).
     if (!prev) seenAnim = s.anim ? s.anim.id : 0;    // already over (or half over) when we loaded
+    // Dreidel spins, played if we saw them start (not on a reload halfway).
+    var sp = s.spins || {};
+    if (seenSpin === null) {
+      seenSpin = {};
+      Object.keys(sp).forEach(function (k) { seenSpin[k] = sp[k].id; });
+    }
+    Object.keys(sp).forEach(function (k) {
+      var x = sp[k];
+      if (x.id <= (seenSpin[k] || 0)) return;
+      seenSpin[k] = x.id;
+      var age = (s.now - x.at) * 1000;
+      if (age >= x.secs * 1000) return;
+      var from = (prev && prev.dreidels && prev.dreidels[k]) || DREST[k] || x.letter;
+      var fi = DLET.indexOf(from), ti = DLET.indexOf(x.letter);
+      dPlay[k] = { start: Date.now() - age, secs: x.secs, from: from, to: x.letter, landed: 0,
+                   turns: DTURNS + (((ti - fi) % 4) + 4) % 4 };
+    });
     if (s.anim && s.anim.id > seenAnim) {
       var age = (s.now - s.anim.at) * 1000, secs = s.anim.secs * 1000;
       if (age < secs) {
