@@ -5055,8 +5055,8 @@ window.Menorah = (function () {
       b = 'Lighting the last candle';
     } else if (st.session) {
       a = st.practice ? 'Practice' : 'The ' + ORD[st.night] + ' night';
-      b = st.lit.length === 0 ? 'Touch the menorah to light the shamash'
-        : 'Touch the menorah to light the next candle';
+      b = st.lit.length === 0 ? 'Touch the sparkling shamash to light it'
+        : 'Touch the sparkling candle to light it';     // only that one counts (camera)
     } else if (st.takeover) {                    // just finished lighting
       a = st.practice ? 'Practice menorah' : 'The ' + ORD[st.night] + ' night of Hanukkah';
       b = 'All ' + st.candles.length + ' candles are lit!';
