@@ -8986,6 +8986,11 @@ setInterval(fetchWallMessage, 20000);
 //      the kids' artwork instead.
 // LOCAL ONLY, like the wall message — the Pages fallback has neither endpoint.
 let _wallCfg = {main: 'auto', hidden: []};
+// What applyWallConfig() last resolved to, reported back on the config poll so
+// the Wall Board knows whether the picture picker applies (in Auto it can't
+// tell). And the picked picture last acted on. var: applyWallConfig() can run
+// before this line.
+var _wallEff = null, _artPinSeen = null;
 let _everyoneHome = false;      // set by renderLocations() via setEveryoneHome()
 
 // Everyone-home has to SETTLE before auto hands the wall over to Frame/art
@@ -9116,6 +9121,7 @@ function applyWallConfig(){
   // arrived at: art = artwork in the MAP SLOT with the rest of the dashboard
   // intact, frame = the whole screen.
   const eff = takeover ? 'menorah' : (mode === 'auto' ? autoMain() : mode);
+  _wallEff = eff;
   // During Hanukkah the menorah takes turns with the artwork (armArtTimer):
   // full screen in Frame, inside the map card in art mode.
   const artish = eff === 'frame' || eff === 'art';
@@ -9206,7 +9212,14 @@ function ensureArt(){
         const fresh = prev.length
           ? _artIds.filter(function (x) { return prev.indexOf(x.url) === -1; })
           : [];
-        if (fresh.length) {
+        if (fresh.length && artPinned()) {
+          // A picked picture stays put; new arrivals wait for the slideshow.
+          _artNewQueue = fresh.map(function (x) { return x.url; })
+            .concat(_artNewQueue.filter(function (u) {
+              return !fresh.some(function (x) { return x.url === u; });
+            }));
+          renderArt();
+        } else if (fresh.length) {
           // Queued newest-first, minus the one going up right now. Anything
           // already waiting stays behind them: a brand new picture outranks a
           // slightly less new one.
@@ -9245,8 +9258,20 @@ function artLabel(a){
   return [a.title, who, when].filter(Boolean).join(' \u2014 ');
 }
 
+// A picture picked on the Wall Board (Jeff, 2026-12-06) holds the screen in
+// art and Frame mode until "Back to the slideshow" or the morning reset. By id,
+// not URL: the URL's ?v= changes when a picture is rotated or polished.
+// A picked id that isn't in the roster (deleted) counts as no pick.
+function artPinned(){
+  const id = _wallCfg && _wallCfg.art;
+  if (!id) return null;
+  return _artIds.filter(function (x) { return x.id === id; })[0] || null;
+}
+
 function currentArt(){
   if (!_artIds.length) return null;
+  const pin = artPinned();
+  if (pin) return pin;
   const hit = _artIds.filter(function (x) { return x.url === _artCur; })[0];
   return hit || _artIds[0];
 }
@@ -9440,7 +9465,10 @@ function menorahTurnDue(){
 function armArtTimer(ms){
   clearTimeout(_artTimer);
   _artTimer = setTimeout(function(){
-    if (document.body.classList.contains('show-art') && !document.hidden && !isSleeping()) {
+    if (artPinned()) {
+      if (_menTurn) { _menTurn = false; applyWallConfig(); }
+      armArtTimer();
+    } else if (document.body.classList.contains('show-art') && !document.hidden && !isSleeping()) {
       if (_menTurn) { _menTurn = false; applyWallConfig(); nextArt(); return; }
       if (menorahTurnDue()) { _menTurn = true; applyWallConfig(); armArtTimer(MENORAH_TURN_MS); return; }
       nextArt();
@@ -9457,13 +9485,26 @@ function fetchWallConfig(){
   // While the fish tank is up, each poll carries its frame rate and render
   // quality back, so how the stick is really coping shows up in wall-message's
   // request log (journalctl --user -u wall-message | grep fps=).
-  const q = (window.FishTank && FishTank.running())
-    ? '?fps=' + FishTank.fps() + '&q=' + FishTank.quality().cap + 'x' + FishTank.quality().scale + '&ms=' + FishTank.prof() : '';
+  // It also says what the wall is showing (eff), for the Wall Board's picker.
+  const q = '?eff=' + encodeURIComponent(_wallEff || '') + ((window.FishTank && FishTank.running())
+    ? '&fps=' + FishTank.fps() + '&q=' + FishTank.quality().cap + 'x' + FishTank.quality().scale + '&ms=' + FishTank.prof() : '');
   fetch('/api/wall-config' + q, { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (c) {
       if (!c) return;
-      _wallCfg = c; applyWallConfig();
+      _wallCfg = c;
+      const pin = c.art || null;
+      if (pin !== _artPinSeen) {
+        _artPinSeen = pin;
+        // Picked: up at once (a menorah turn gives way). Not in the roster
+        // yet (just uploaded): fetch it now. Unpicked: the picture on screen
+        // gets a fresh turn, then the slideshow carries on from it.
+        _menTurn = false;
+        if (pin && !artPinned()) _artFetchedAt = 0;
+        if (_artIds.length) renderArt();
+        armArtTimer();
+      }
+      applyWallConfig();
       // Feed / visitor taps from the Wall Board page ride along in `fish`.
       if (c.fish && window.FishTank) FishTank.events(c.fish);
     })
