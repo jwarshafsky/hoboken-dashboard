@@ -8237,6 +8237,11 @@ async function fetchAlerts() {
     // An unparseable/missing pubDate keeps the alert (fail-open: better a
     // stale alert than a silently dropped fresh one).
     const MAX_ALERT_AGE_MS = 2 * 24 * 3600 * 1000;
+    // NJT's RSS repeats one advisory once PER ROUTE ("BUS 22", "BUS 89",
+    // "BUS 126" for a single detour, same link + text), so show each advisory
+    // once: skip it if its link OR its text has already been shown
+    // (Jeff, 2026-12-12: "duplicate NJT alerts on wall display").
+    const seenAlert = new Set();
     if (Array.isArray(data.njt_alerts)) {
       for (const a of data.njt_alerts) {
         if (a.error) continue;
@@ -8244,6 +8249,11 @@ async function fetchAlerts() {
         if (isFinite(posted) && Date.now() - posted > MAX_ALERT_AGE_MS) continue;
         const text = a.description || a.title || '';
         if (!RELEVANT_KEYWORDS.test(text)) continue;
+        const linkKey = (a.link || '').trim().toLowerCase();
+        const textKey = text.replace(/\s+/g, ' ').trim().toLowerCase();
+        if ((linkKey && seenAlert.has('l:' + linkKey)) || seenAlert.has('t:' + textKey)) continue;
+        if (linkKey) seenAlert.add('l:' + linkKey);
+        seenAlert.add('t:' + textKey);
         items.push({ text: text, badge: 'njt', badgeText: 'NJT', isAlert: true });
       }
     }
